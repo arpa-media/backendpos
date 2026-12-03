@@ -8,7 +8,10 @@ use InvalidArgumentException;
 
 class FinancePettyCashExpensePostingService
 {
-    public function __construct(private readonly FinanceGeneralPostingService $generalPosting)
+    public function __construct(
+        private readonly FinanceGeneralPostingService $generalPosting,
+        private readonly FinanceF12BNativeCoaService $nativeCoa,
+    )
     {
     }
 
@@ -276,90 +279,72 @@ class FinancePettyCashExpensePostingService
 
     public function postOne(string $itemId, ?string $userId, array $authorizedOutletIds): array
     {
-        if (! Schema::hasColumn('finance_expense_report_items', 'general_posting_id')) {
-            throw new InvalidArgumentException('Schema I09 belum tersedia. Jalankan php artisan migrate.');
+        app(\App\Services\ErpV11\I18PettyCashPostingService::class)->assertLegacyExpenseAllowed($itemId);
+        if (! Schema::hasColumn('finance_expense_report_items', 'v11_coa_id')
+            || ! Schema::hasColumn('finance_expense_report_items', 'general_posting_id')
+            || ! Schema::hasTable('finance_v11_i18_maps')) {
+            throw new InvalidArgumentException('Migration F12-B / mapping I18 belum tersedia.');
         }
-
-        $item = DB::table('finance_expense_report_items as i')
-            ->join('finance_expense_reports as r', 'r.id', '=', 'i.report_id')
-            ->leftJoin('outlets as o', 'o.id', '=', 'r.outlet_id')
-            ->where('i.id', $itemId)
-            ->first([
-                'i.id','i.report_id','i.account_id','i.coa_code','i.coa_name','i.description','i.amount','i.marking','i.note','i.general_posting_id',
-                'r.company_code','r.outlet_id','r.business_date','o.name as outlet_name',
+        return DB::transaction(function () use ($itemId, $userId, $authorizedOutletIds): array {
+            $item = DB::table('finance_expense_report_items as i')
+                ->join('finance_expense_reports as r', 'r.id', '=', 'i.report_id')
+                ->leftJoin('outlets as o', 'o.id', '=', 'r.outlet_id')
+                ->where('i.id', $itemId)->lockForUpdate()->first([
+                    'i.id','i.report_id','i.account_id','i.v11_coa_id','i.coa_code','i.coa_name',
+                    'i.description','i.amount','i.note','i.general_posting_id',
+                    'r.company_code','r.outlet_id','r.business_date','o.name as outlet_name',
+                ]);
+            if (!$item) throw new InvalidArgumentException('Baris Petty Cash tidak ditemukan.');
+            if (!in_array((string)$item->outlet_id, array_map('strval', $authorizedOutletIds), true))
+                throw new InvalidArgumentException('Outlet Petty Cash berada di luar scope mutasi user.');
+            if ($item->general_posting_id || DB::table('finance_general_postings')
+                ->where('source_key', 'PETTY_CASH_EXPENSE_ITEM:'.(string)$item->id)->exists())
+                throw new InvalidArgumentException('Expense sudah terhubung GP lama. Tidak membuat jurnal kedua.');
+            app(\App\Services\ErpV11\I18PettyCashPostingService::class)->assertLegacyExpenseAllowed($itemId);
+            $company = strtoupper(trim((string)($item->company_code ?? '')));
+            if (!in_array($company, ['BKJB','MDMF'], true))
+                throw new InvalidArgumentException('Petty Cash native GP baru tersedia untuk BKJB/MDMF.');
+            $amountCents = \App\Services\ErpV11\I18PettyCashPostingService::cents((string)$item->amount);
+            if ($amountCents <= 0) throw new InvalidArgumentException('Nominal Petty Cash harus positif.');
+            $amount = \App\Services\ErpV11\I18PettyCashPostingService::money($amountCents);
+            $expense = $this->nativeCoa->expense($company,
+                $item->v11_coa_id ? (string)$item->v11_coa_id : null,
+                $item->account_id ? (string)$item->account_id : null);
+            $cash = $this->nativeCoa->pettyCash($company, (string)$item->outlet_id);
+            if ((string)$expense->id === (string)$cash->id)
+                throw new InvalidArgumentException('Akun biaya dan kas kecil V11 tidak boleh sama.');
+            $identity = 'ERP_F12B_PETTY:EXPENSE:'.strtoupper((string)$item->id);
+            $key = 'ERP11:'.$company.':'.$item->outlet_id.':PETTY_CASH:'.hash('sha256',$identity);
+            $description = 'Petty Cash · '.trim((string)$item->description);
+            $result = $this->generalPosting->stageNativeV11System([
+                'source_key'=>$key,'source_code'=>'ERP11_PETTY_CASH',
+                'source_module'=>'PETTY_CASH','source_identity'=>$identity,
+                'reference_no'=>'PC-'.str_replace('-','',(string)$item->business_date).'-'.substr((string)$item->id,-6),
+                'company_code'=>$company,'outlet_id'=>(string)$item->outlet_id,
+                'marking'=>'MARKING','business_date'=>(string)$item->business_date,
+                'journal_date'=>(string)$item->business_date,'description'=>$description,
+                'metadata'=>['f12b_petty_cash_item_id'=>(string)$item->id,
+                    'report_id'=>(string)$item->report_id,'coa_v11_code'=>(string)$expense->code,
+                    'gl_posted'=>false],
+            ], [
+                ['v11_coa_id'=>(string)$expense->id,'debit'=>$amount,'credit'=>'0.00','description'=>$description],
+                ['v11_coa_id'=>(string)$cash->id,'debit'=>'0.00','credit'=>$amount,'description'=>'Pengurangan kas kecil'],
+            ], $userId);
+            if (($result['status'] ?? '') !== 'DRAFT' || ($result['idempotent'] ?? false))
+                throw new InvalidArgumentException('GP telah tersedia; jangan membuat expense ganda.');
+            $gpId = (string)$result['general_posting_id'];
+            DB::table('finance_expense_report_items')->where('id',$itemId)->update([
+                'marking'=>'MARKING','general_posting_id'=>$gpId,
+                'posted_at'=>null,'posted_by_user_id'=>null,'updated_at'=>now(),
             ]);
-
-        if (! $item) throw new InvalidArgumentException('Baris Petty Cash tidak ditemukan.');
-        if (! in_array((string) $item->outlet_id, array_map('strval', $authorizedOutletIds), true)) {
-            throw new InvalidArgumentException('Outlet Petty Cash berada di luar scope akses user.');
-        }
-
-        $amount = round((float) $item->amount, 2);
-        if ($amount <= 0) throw new InvalidArgumentException('Nominal Petty Cash harus lebih besar dari 0.');
-
-        $company = strtoupper(trim((string) ($item->company_code ?? '')));
-        if ($company === '') throw new InvalidArgumentException('PT Petty Cash belum terpetakan.');
-        // ERP FINANCE V8 I05: Petty Cash is always MARKING. Client payload and
-        // legacy row values are not allowed to select UNMARKING for new/reposted
-        // Petty Cash General Posting.
-        $marking = 'MARKING';
-
-        $expenseAccountId = $this->activePostableAccount((string) ($item->account_id ?? ''), (string) ($item->coa_code ?? ''));
-        $cashAccountId = $this->pettyCashAccount($company, (string) $item->outlet_id);
-        $sourceKey = 'PETTY_CASH_EXPENSE_ITEM:'.(string) $item->id;
-        $description = 'Petty Cash · '.trim((string) $item->description);
-
-        $result = $this->generalPosting->stageSystem([
-            'source_key' => $sourceKey,
-            'source_code' => 'PETTY_CASH_EXPENSE',
-            'source_module' => 'PETTY_CASH',
-            'source_identity' => (string) $item->id,
-            'reference_no' => 'PC-'.str_replace('-', '', (string) $item->business_date).'-'.substr((string) $item->id, -6),
-            'company_code' => $company,
-            'outlet_id' => (string) $item->outlet_id,
-            'marking' => $marking,
-            'business_date' => (string) $item->business_date,
-            'journal_date' => (string) $item->business_date,
-            'description' => $description,
-            'subtotal' => $amount,
-            'payable' => $amount,
-            'metadata' => [
-                'petty_cash_report_id' => (string) $item->report_id,
-                'petty_cash_item_id' => (string) $item->id,
-                'petty_cash_source' => 'REPORT_DAILY',
-                'outlet_name' => (string) ($item->outlet_name ?? ''),
-                'coa_code' => (string) ($item->coa_code ?? ''),
-                'coa_name' => (string) ($item->coa_name ?? ''),
-                'note' => (string) ($item->note ?? ''),
-            ],
-        ], [
-            ['account_id' => $expenseAccountId, 'debit' => $amount, 'credit' => 0, 'description' => $description],
-            ['account_id' => $cashAccountId, 'debit' => 0, 'credit' => $amount, 'description' => 'Kas Petty Cash · '.$description],
-        ], $userId, true);
-
-        $generalPostingId = (string) ($result['general_posting_id'] ?? $result['id'] ?? '');
-        $posting = $generalPostingId !== ''
-            ? DB::table('finance_general_postings')->where('id', $generalPostingId)->first(['id','posting_no','status','posting_version','posted_at'])
-            : null;
-
-        DB::table('finance_expense_report_items')->where('id', $item->id)->update([
-            'marking' => 'MARKING',
-            'general_posting_id' => $generalPostingId ?: null,
-            'posted_at' => ($posting && (string) $posting->status === 'POSTED') ? ($posting->posted_at ?? now()) : null,
-            'posted_by_user_id' => ($posting && (string) $posting->status === 'POSTED') ? $userId : null,
-            'updated_at' => now(),
-        ]);
-
-        return [
-            'id' => (string) $item->id,
-            'general_posting_id' => $generalPostingId,
-            'posting_no' => $posting?->posting_no ? (string) $posting->posting_no : null,
-            'status' => $posting?->status ? (string) $posting->status : (string) ($result['status'] ?? 'POSTED'),
-            'posting_version' => (int) ($posting?->posting_version ?? $result['posting_version'] ?? 0),
-            'journal_entry_id' => $result['journal_entry_id'] ?? null,
-            'journal_no' => $result['journal_no'] ?? null,
-            'idempotent' => (bool) ($result['idempotent'] ?? false),
-        ];
+            $gp = DB::table('finance_general_postings')->where('id',$gpId)
+                ->first(['posting_no','posting_version']);
+            return ['id'=>$itemId,'general_posting_id'=>$gpId,
+                'posting_no'=>(string)($gp->posting_no ?? ''),'status'=>'DRAFT',
+                'posting_version'=>(int)($gp->posting_version ?? 0),
+                'journal_entry_id'=>null,'journal_no'=>null,
+                'idempotent'=>false,'gl_posted'=>false];
+        }, 3);
     }
 
     public function bulkPost(array $itemIds, ?string $userId, array $authorizedOutletIds): array
@@ -383,35 +368,6 @@ class FinancePettyCashExpensePostingService
         }
 
         return ['success' => $success, 'failed' => $failed, 'results' => $results];
-    }
-
-    private function activePostableAccount(string $accountId, string $code): string
-    {
-        $query = DB::table('finance_chart_of_accounts')->where('is_active', true)->where('is_postable', true);
-        $row = $accountId !== '' ? (clone $query)->where('id', $accountId)->first(['id']) : null;
-        if (! $row && $code !== '') $row = (clone $query)->where('code', $code)->first(['id']);
-        if (! $row) throw new InvalidArgumentException('COA expense Petty Cash tidak aktif/postable.');
-        return (string) $row->id;
-    }
-
-    private function pettyCashAccount(string $companyCode, string $outletId): string
-    {
-        if (Schema::hasTable('finance_purchasing_payment_mappings')) {
-            $mapping = DB::table('finance_purchasing_payment_mappings')
-                ->where('company_code', $companyCode)
-                ->where('payment_method', 'PETTY_CASH')
-                ->where('is_active', true)
-                ->where(function ($q) use ($outletId): void {
-                    $q->where('outlet_id', $outletId)->orWhereNull('outlet_id');
-                })
-                ->orderByRaw('CASE WHEN outlet_id = ? THEN 0 ELSE 1 END', [$outletId])
-                ->first(['cash_account_id']);
-            if ($mapping?->cash_account_id) {
-                return $this->activePostableAccount((string) $mapping->cash_account_id, '');
-            }
-        }
-
-        return $this->activePostableAccount('', '1-10001');
     }
 
     private function emptySummary(): array

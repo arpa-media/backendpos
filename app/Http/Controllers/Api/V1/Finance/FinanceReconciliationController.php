@@ -26,18 +26,14 @@ class FinanceReconciliationController extends Controller
 
     public function options(Request $request)
     {
-        $scope = BackofficeOutletScope::resolve($request, FinanceOutletFilter::FILTER_ALL, false);
-        $canAdjust = (bool) $request->attributes->get('outlet_scope_can_adjust', false);
-        $options = collect($scope['options'] ?? [])->filter(fn ($row) => ($row['kind'] ?? '') === 'outlet' && ($row['is_active'] ?? true))
-            ->filter(fn ($row) => $canAdjust || in_array((string) ($row['value'] ?? ''), array_map('strval', $scope['outlet_ids'] ?? []), true))
-            ->map(function ($row) {
-                $id = (string) ($row['value'] ?? '');
-                return [
-                    'value' => $id,
-                    'label' => (string) ($row['label'] ?? $id),
-                    'company_code' => $this->financeScope->companyForOutlet($id),
-                ];
-            })->values()->all();
+        // F06: Finance readers may inspect any PT/outlet; Sanctum + Spatie still
+        // guard this route. The separate write methods retain outlet authorization.
+        $options = collect($this->financeScope->outletMappings(true))
+            ->map(fn (array $row) => [
+                'value' => $row['id'],
+                'label' => $row['name'],
+                'company_code' => $row['company_code'],
+            ])->values()->all();
 
         return ApiResponse::ok([
             'outlets' => $options,
@@ -55,10 +51,13 @@ class FinanceReconciliationController extends Controller
             'status' => ['nullable', 'in:DRAFT,POSTED,CANCELLED'],
             'per_page' => ['nullable', 'integer', 'min:10', 'max:100'],
         ]);
-        $scope = BackofficeOutletScope::resolve($request, $validated['outlet_filter'] ?? FinanceOutletFilter::FILTER_ALL, false);
-        $outletIds = array_values(array_filter(array_map('strval', $scope['outlet_ids'] ?? [])));
+        $outletFilter = trim((string) ($validated['outlet_filter'] ?? ''));
+        if ($outletFilter !== '' && strtoupper($outletFilter) !== FinanceOutletFilter::FILTER_ALL
+            && ! preg_match('/^[0-9a-hjkmnp-tv-z]{26}$/iD', $outletFilter)) {
+            throw ValidationException::withMessages(['outlet_filter' => 'Pilih outlet yang valid.']);
+        }
         $query = DB::table('finance_reconciliations as r')->leftJoin('outlets as o', 'o.id', '=', 'r.outlet_id')
-            ->when($outletIds, fn ($q) => $q->whereIn('r.outlet_id', $outletIds))
+            ->when(strlen($outletFilter) === 26, fn ($q) => $q->where('r.outlet_id', $outletFilter))
             ->when($validated['date_from'] ?? null, fn ($q, $v) => $q->where('r.business_date', '>=', $v))
             ->when($validated['date_to'] ?? null, fn ($q, $v) => $q->where('r.business_date', '<=', $v))
             ->when($validated['status'] ?? null, fn ($q, $v) => $q->where('r.status', $v), fn($q)=>$q->whereIn('r.status',['DRAFT','POSTED']))
@@ -74,8 +73,12 @@ class FinanceReconciliationController extends Controller
     public function source(Request $request)
     {
         $data = $request->validate(['outlet_filter'=>['required','string','max:100'], 'business_date'=>['required','date_format:Y-m-d']]);
-        $scope = $this->singleOutletScope($request, $data['outlet_filter']);
-        return ApiResponse::ok($this->source->build($scope['outlet_id'], $data['business_date']));
+        $outletId = trim((string) $data['outlet_filter']);
+        if (! preg_match('/^[0-9a-hjkmnp-tv-z]{26}$/iD', $outletId)
+            || ! DB::table('outlets')->where('id', $outletId)->where('is_active', true)->where('type', 'outlet')->exists()) {
+            throw ValidationException::withMessages(['outlet_filter' => 'Pilih satu outlet aktif.']);
+        }
+        return ApiResponse::ok($this->source->build($outletId, $data['business_date']));
     }
 
     public function createDraft(Request $request)
@@ -92,7 +95,7 @@ class FinanceReconciliationController extends Controller
 
     public function show(Request $request, string $id)
     {
-        $this->assertDocumentScope($request, $id);
+        // Read-only details follow the Finance cross-PT visibility contract.
         $row = DB::table('finance_reconciliations as r')->leftJoin('outlets as o','o.id','=','r.outlet_id')
             ->where('r.id',$id)->first(['r.*','o.name as outlet_name','o.code as outlet_code']);
         if (! $row) return ApiResponse::error('Reconciliation tidak ditemukan.', 'NOT_FOUND', 404);
@@ -118,6 +121,22 @@ class FinanceReconciliationController extends Controller
         $payload['source_check_mode']='MANUAL_REFRESH';
         $payload['source_snapshot']=json_decode((string)$row->source_snapshot,true);
         return ApiResponse::ok($payload);
+    }
+
+    // ERP-FZ07:SALES-DETAIL-GET — snapshot-only indexed pagination; no live POS rebuild.
+    public function salesEvidence(Request $request, string $id)
+    {
+        $data = $request->validate([
+            'marking' => ['nullable', 'in:ALL,MARKING,UNMARKING'],
+            'page' => ['nullable', 'integer', 'min:1', 'max:100000'],
+            'per_page' => ['nullable', 'integer', 'min:10', 'max:50'],
+        ]);
+        try {
+            return ApiResponse::ok(app(\App\Services\Finance\Fz07SalesEvidenceService::class)->page(
+                $id,(string)($data['marking']??'ALL'),(int)($data['page']??1),(int)($data['per_page']??30)));
+        } catch (InvalidArgumentException $e) {
+            return ApiResponse::error($e->getMessage(),'FZ07_SOURCE_EVIDENCE',422);
+        }
     }
 
     public function update(Request $request, string $id)

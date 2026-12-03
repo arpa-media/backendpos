@@ -300,7 +300,7 @@ class PosCheckoutService
             ->keyBy(fn (Sale $sale) => trim((string) ($sale->client_sync_id ?? '')));
     }
 
-    public function checkout(User $user, string $outletId, array $payload): Sale
+    public function checkout(User $user, string $outletId, array $payload, bool $explicitOffline = false): Sale
     {
         // V21-HF01: decide eligibility from the ORIGINAL queue payload before
         // rescueOfflinePayload can fill absent prices from today's price master.
@@ -308,6 +308,9 @@ class PosCheckoutService
         // original snapshot-total comparisons below remain mandatory.
         $v2HydrationRecoveryCandidate = PosPricingV2HydrationRecoveryV21HF01::canRecover($payload);
 
+        $existing = $this->findExistingSaleByClientSyncId($outletId, $payload['client_sync_id'] ?? null);
+        if ($existing) return $existing;
+        if ($explicitOffline) \App\Support\LegacyPaidQueueGuardC01::requirePaidEvidence($payload);
         if ($this->isOfflineLikePayload($payload)) {
             $payload = $this->rescueOfflinePayload($outletId, $payload);
         }
@@ -1096,7 +1099,44 @@ class PosCheckoutService
                 && (int) ($v2Snapshot['version'] ?? 0) === 2
                 && ($v2Snapshot['kind'] ?? '') === $v2Kind;
             $v2RecoverHydration = !$v2CompleteContract && $v2HydrationRecoveryCandidate;
-            if ($v2Requested) {
+            $v4Requested = \App\Support\PosPricingV4::requested($payload);
+            if ($v4Requested) {
+                // Preserve the prior Squad item entitlement; V4 only replaces final cart rounding.
+                if ($selectedSquadPackage !== null) {
+                    if (count($discountSnapshots) !== 1) {
+                        throw ValidationException::withMessages(['discounts' => ['V4 Squad requires a single Squad package.']]);
+                    }
+                    $squadV4 = PosPricingV16I02::squad($saleItems, $selectedSquadProductIds, $discountSquadNisjInput,
+                        $saleChannel === SalesChannels::DELIVERY ? 0 : (int) $offlineSnapshot['tax_percent_snapshot'], $saleChannel);
+                    if ($squadV4 !== null && $squadBase === (int) $squadV4['eligible_subtotal']) {
+                        $discountAmount = (int) $squadV4['discount_amount'];
+                        $discountSnapshots[0]['base_discount_amount'] = $squadV4['base_discount_amount'];
+                        $discountSnapshots[0]['additional_squad_rounding_discount'] = $squadV4['additional_squad_rounding_discount'];
+                        $discountSnapshots[0]['effective_discount_amount'] = $discountAmount;
+                        $discountSnapshots[0]['amount'] = $discountAmount;
+                        $discountSnapshots[0]['line_targets'] = $squadV4['line_targets'];
+                        $discountSnapshots[0]['pricing_rule_version'] = 4;
+                    }
+                } else {
+                    // Recompute ordinary discount from the captured package specifications, not today's master.
+                    $expectedDiscount = 0;
+                    if ($discountSnapshots) {
+                        foreach ($discountSnapshots as $spec) {
+                            $applies = strtoupper((string) ($spec['applies_to'] ?? ''));
+                            $customers = (array) ($spec['customer_ids'] ?? []);
+                            $base = $applies === 'CUSTOMER' && !$customers ? 0 : $this->resolveDiscountBase(
+                                $applies, $subtotal, $saleItems, (array) ($spec['product_ids'] ?? []), $customers, $customer, $discountSquadNisjInput);
+                            $expectedDiscount += $this->calculateDiscountAmountFromBase((string) ($spec['discount_type'] ?? 'NONE'), (int) ($spec['discount_value'] ?? 0), $base);
+                        }
+                    } else {
+                        $expectedDiscount = $this->calculateDiscountAmountFromBase($discountType, $discountValue, $discountableSubtotal);
+                    }
+                    $discountAmount = min($discountableSubtotal, $expectedDiscount);
+                }
+                $taxableBase = max(0, $discountableSubtotal - $discountAmount);
+                $v4Expected = \App\Support\PosPricingV4::verify($payload, $saleChannel, $subtotal, $discountableSubtotal, $discountAmount, (int) $offlineSnapshot['tax_percent_snapshot']);
+                \App\Support\PosPricingV4::verifyPayment($payload, $v4Expected['grand_total'], (string) ($offlineSnapshot['payment_method_type'] ?? $payment['payment_method_type_snapshot'] ?? $pm->type));
+            } elseif ($v2Requested) {
                 if (array_key_exists('pricing_v3', $offlineSnapshot) || !$useOfflineSnapshot
                     || !in_array($v2Kind, ['SQUAD', 'ONLINE_500'], true)
                     || (!$v2CompleteContract && !$v2RecoverHydration)) {
@@ -1232,7 +1272,7 @@ class PosCheckoutService
                     ? 0
                     : max(0, min(100, (int) ($offlineSnapshot['tax_percent_snapshot'] ?? $taxPercent ?? 0)));
                 $serviceChargeTotal = 0;
-                $roundingTotal = $v3Requested ? (int) $v3Expected['rounding_total'] : ($v2Requested ? (int) $v2Expected['rounding_total'] : (int) ($offlineSnapshot['rounding_total'] ?? 0));
+                $roundingTotal = $v4Requested ? $v4Expected['rounding_total'] : ($v3Requested ? (int) $v3Expected['rounding_total'] : ($v2Requested ? (int) $v2Expected['rounding_total'] : (int) ($offlineSnapshot['rounding_total'] ?? 0)));
 
                 // Canonical server-side rule: tax must always be applied after discount,
                 // but PACKAGING lines are excluded from both discount and tax bases.
@@ -1262,7 +1302,11 @@ class PosCheckoutService
             // 8) Payment rule
             $inputPaid = (int) ($payment['amount'] ?? 0);
             if ($useOfflineSnapshot) {
-                $resolvedPayment = SaleAmountBreakdown::resolvePaymentSnapshot(
+                $legacyPayment = \App\Support\LegacyPaidQueueGuardC01::validate($payload, [
+                    'subtotal'=>(int)$subtotal, 'discount_amount'=>(int)$discountAmount,
+                    'tax_total'=>(int)$taxTotal, 'rounding_total'=>(int)$roundingTotal, 'grand_total'=>(int)$grandTotal,
+                ], (string) ($offlineSnapshot['payment_method_type'] ?? $payment['payment_method_type_snapshot'] ?? $pm->type), $inputPaid);
+                $resolvedPayment = $legacyPayment ?? SaleAmountBreakdown::resolvePaymentSnapshot(
                     (string) ($offlineSnapshot['payment_method_type'] ?? $payment['payment_method_type_snapshot'] ?? $pm->type),
                     (int) $grandTotal,
                     (int) ($offlineSnapshot['paid_total'] ?? $inputPaid ?? $grandTotal),
@@ -1358,6 +1402,10 @@ class PosCheckoutService
                 'updated_at' => $transactionAtUtc,
             ];
 
+            // HF02: persist only validated checkout provenance; no historical backfill.
+            $saleAttributes['pricing_rule_version'] = $v4Requested ? 4 : ($v3Requested ? 3 : ($v2Requested ? 2 : 1));
+            // HF03: immutable verified paid pricing basis, not client-supplied provenance.
+            if ($v4Requested) $saleAttributes['original_paid_pricing_snapshot'] = $v4Expected;
             $sale = Sale::query()->forceCreate($this->applyPrintedIdentityColumns($saleAttributes, [
                 'printed_sale_number' => $requestedPrintedSaleNumber !== '' ? substr($requestedPrintedSaleNumber, 0, 40) : $resolvedSaleNumber,
                 'printed_queue_no' => $requestedPrintedQueueNo !== '' ? substr($requestedPrintedQueueNo, 0, 20) : $resolvedQueueNo,
@@ -1765,6 +1813,13 @@ class PosCheckoutService
 
     public function rescueOfflinePayload(string $outletId, array $payload): array
     {
+        if (\App\Support\PosPricingV4::requested($payload)) {
+            \App\Support\PosPricingV4::assertEnvelope($payload);
+            $payload['outlet_id'] = $payload['outlet_id'] ?? $outletId;
+            return $payload; // never rescue V4 prices from current master
+        }
+        // C01: never hydrate missing prices from today's master for a paid legacy snapshot.
+        \App\Support\LegacyPaidQueueGuardC01::beforeRescue($payload);
         $payloadChannel = strtoupper(trim((string) ($payload['channel'] ?? '')));
         $items = is_array($payload['items'] ?? null) ? $payload['items'] : [];
 

@@ -1,0 +1,615 @@
+{
+  "contract": "ERP-PD-FIX-V1-I15-LEDGER",
+  "sources": [
+    "I01",
+    "I02",
+    "I03",
+    "I04",
+    "I05",
+    "I06",
+    "I07",
+    "I08",
+    "I09",
+    "I10",
+    "I11",
+    "I12",
+    "I13",
+    "I14"
+  ],
+  "files": [
+    {
+      "path": "backend/app/Console/Commands/ErpPdFixV1I04FinanceReviewerGuardCommand.php",
+      "expected": "8d43fcb1bc5730629a7770720ddae7ffa5534d3df9f510b6cc513969d41ecbb7",
+      "history": [
+        {
+          "iteration": "I04",
+          "before": null,
+          "after": "b6e0a289c1fcedd1d526976dd28b6f500678c842e6906649026d3c6957302136",
+          "optionalIfAbsent": false
+        },
+        {
+          "iteration": "I07",
+          "before": "b6e0a289c1fcedd1d526976dd28b6f500678c842e6906649026d3c6957302136",
+          "after": "8d43fcb1bc5730629a7770720ddae7ffa5534d3df9f510b6cc513969d41ecbb7",
+          "optionalIfAbsent": true
+        }
+      ]
+    },
+    {
+      "path": "backend/app/Console/Commands/ErpPdFixV1I05HandoffAuditCommand.php",
+      "expected": "cbd9bbc201f9956ebbb620eb677c286dd8977be1bbf96ca716663b5b35a7d131",
+      "history": [
+        {
+          "iteration": "I05",
+          "before": null,
+          "after": "cbd9bbc201f9956ebbb620eb677c286dd8977be1bbf96ca716663b5b35a7d131",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/app/Console/Commands/ErpPdFixV1I07ReadinessCommand.php",
+      "expected": "948cd1cc1368992ff2fe46bf2bd974e1d4f8ceeeb7aea84a4e137ae350cacccb",
+      "history": [
+        {
+          "iteration": "I07",
+          "before": null,
+          "after": "948cd1cc1368992ff2fe46bf2bd974e1d4f8ceeeb7aea84a4e137ae350cacccb",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/app/Console/Commands/ErpPdFixV1I09RolePivotGuardCommand.php",
+      "expected": "e59923978a70837d5ffeba93179a4d591305218fc9f432c93300b78980c86355",
+      "history": [
+        {
+          "iteration": "I09",
+          "before": null,
+          "after": "e59923978a70837d5ffeba93179a4d591305218fc9f432c93300b78980c86355",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/app/Console/Commands/ErpPdFixV1I11HandoffMatrixAuditCommand.php",
+      "expected": "1f07cb3bd4bad872f1f7f025ee4dd841769a06f829feb43556c7b69ba27b000e",
+      "history": [
+        {
+          "iteration": "I11",
+          "before": null,
+          "after": "1f07cb3bd4bad872f1f7f025ee4dd841769a06f829feb43556c7b69ba27b000e",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/app/Http/Controllers/Api/V1/ErpPdFixV1I10RolePivotPreflightController.php",
+      "expected": "989d03c0382c26fdd169dc8cb9a1044ee76d7e9825e945a915abf57984d4e7d3",
+      "history": [
+        {
+          "iteration": "I10",
+          "before": null,
+          "after": "989d03c0382c26fdd169dc8cb9a1044ee76d7e9825e945a915abf57984d4e7d3",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/app/Http/Controllers/Api/V1/PurchasingV2/ErpPdFixV1I06PurchasingBridgeController.php",
+      "expected": "a9c081f81b60045377c929099af68fa013d45470144b2e0f0f3973533aa32853",
+      "history": [
+        {
+          "iteration": "I06",
+          "before": null,
+          "after": "a9c081f81b60045377c929099af68fa013d45470144b2e0f0f3973533aa32853",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/app/Http/Controllers/Api/V1/PurchasingV2/ErpPdFixV1I12Prv2LinesController.php",
+      "expected": "1067688dff0457e59f184c59728183b5766e839ea24ec0bf28cd17ae70cc0bc2",
+      "history": [
+        {
+          "iteration": "I12",
+          "before": null,
+          "after": "1067688dff0457e59f184c59728183b5766e839ea24ec0bf28cd17ae70cc0bc2",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/app/Services/PurchasingV2/ErpV8I03Hf04ExecutivePermissionMatrix.php",
+      "expected": "60b9ab40976f5de5e68fedb3a229ae462ed3ae255b8355265b79d18655a92189",
+      "history": [
+        {
+          "iteration": "I08",
+          "before": "3edc9b81c4937c86c59b5980eb712aa6b78a8b636850d7b3f2cf92699a774afb",
+          "after": "60b9ab40976f5de5e68fedb3a229ae462ed3ae255b8355265b79d18655a92189",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/app/Services/PurchasingV2/FundRequestV2FinanceReviewerService.php",
+      "expected": "d3cfd3190c098146d915210dec6adcc4a97625a4830bf3acf56074fc9c9ed9a7",
+      "history": [
+        {
+          "iteration": "I05",
+          "before": "1aad0c7761785e14bd0124faaf3a7c500e1125ba6d97229b7d3821baee8f33ca",
+          "after": "d3cfd3190c098146d915210dec6adcc4a97625a4830bf3acf56074fc9c9ed9a7",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/app/Services/PurchasingV2/FundRequestV2MatrixAccessService.php",
+      "expected": "f42675d9fdfe86ee2f32096965e513b346aa97e5e8ecb69521c7a4e785b33b80",
+      "history": [
+        {
+          "iteration": "I05",
+          "before": "93446375551212fdb831fe864c7609d0f8127120c3cc28d4fc2f2d6177d88207",
+          "after": "f42675d9fdfe86ee2f32096965e513b346aa97e5e8ecb69521c7a4e785b33b80",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/app/Services/Security/ErpPermissionV1I05MatrixReconciler.php",
+      "expected": "63f8497a8c34290f7e2a0390a7b1e7fbbb9c9617b8bb953c07ba38f739b2ea1c",
+      "history": [
+        {
+          "iteration": "I08",
+          "before": "e8856af9dc9dee9fb48a4807c6386d475dbd806681ef8c112f0f83f4d0fede07",
+          "after": "63f8497a8c34290f7e2a0390a7b1e7fbbb9c9617b8bb953c07ba38f739b2ea1c",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/routes/api.php",
+      "expected": "44c9228031340f36a497445f4b8bc7d600efa480da1b1d723ab506d784f3a0e2",
+      "history": [
+        {
+          "iteration": "I10",
+          "before": "a21f1a3f7367e65ea8e20ea5361b186cbecd3de0dbf8698417ff857f59ccab16",
+          "after": "44c9228031340f36a497445f4b8bc7d600efa480da1b1d723ab506d784f3a0e2",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/routes/purchasing_v2_i12.php",
+      "expected": "c6d86f3de27b4fa018a1e4b0093d053454890befcf0587f9e9cb54c4d42a81ac",
+      "history": [
+        {
+          "iteration": "I12",
+          "before": "746ff162b0a3da8ced5f13c56cb25e1d74dc03aeaecb1b1268d5cb38e3e9e35a",
+          "after": "c6d86f3de27b4fa018a1e4b0093d053454890befcf0587f9e9cb54c4d42a81ac",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/routes/purchasing_v2_i17.php",
+      "expected": "a4a776d3485b44c7e286df54dc7ac7fec9d14e369231d93b059c482b2be5abdd",
+      "history": [
+        {
+          "iteration": "I06",
+          "before": "5c535ad56eb4ff34786ba2785d10f2c027794d28ad69223370d55c9f9f0e0704",
+          "after": "a4a776d3485b44c7e286df54dc7ac7fec9d14e369231d93b059c482b2be5abdd",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/tests/Unit/ErpPdFixV1I04RoleGuardContractTest.php",
+      "expected": "a596e1d149e1140bb8a9156f235b69a2bc9ce17f3faaa277e1e614a3e06700a4",
+      "history": [
+        {
+          "iteration": "I04",
+          "before": null,
+          "after": "a596e1d149e1140bb8a9156f235b69a2bc9ce17f3faaa277e1e614a3e06700a4",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "backend/tests/Unit/ErpPdFixV1I05HandoffGateTest.php",
+      "expected": "9acc9d36be13d5d0dd8e3a63543bb9391174e76af41a76875f893bcaadd981be",
+      "history": [
+        {
+          "iteration": "I05",
+          "before": null,
+          "after": "9acc9d36be13d5d0dd8e3a63543bb9391174e76af41a76875f893bcaadd981be",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/lib/i10FinanceRolePreflight.mjs",
+      "expected": "ec0123d085d0a0aa1316f773551b6a0f862db07dc21f0507a57a32e25cf89996",
+      "history": [
+        {
+          "iteration": "I10",
+          "before": null,
+          "after": "ec0123d085d0a0aa1316f773551b6a0f862db07dc21f0507a57a32e25cf89996",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/lib/v10BulkRecipePublish.mjs",
+      "expected": "8c8b7e8bdeea82bcef5682f968642b7a6ad58993fd83aef945f3cd6af0409787",
+      "history": [
+        {
+          "iteration": "I01",
+          "before": null,
+          "after": "8c8b7e8bdeea82bcef5682f968642b7a6ad58993fd83aef945f3cd6af0409787",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/components/ErpPdFixV1I14SecurePreview.vue",
+      "expected": "1eb34f01d9cff867a850efc7cf333cdb927758bf137653aa2443723c17ab3bce",
+      "history": [
+        {
+          "iteration": "I14",
+          "before": null,
+          "after": "1eb34f01d9cff867a850efc7cf333cdb927758bf137653aa2443723c17ab3bce",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/i03HrMonitorCards.mjs",
+      "expected": "1bbaec6a07df565daa77bd523284b121d86256fc1b9684948ed66f3d0114c737",
+      "history": [
+        {
+          "iteration": "I03",
+          "before": null,
+          "after": "1bbaec6a07df565daa77bd523284b121d86256fc1b9684948ed66f3d0114c737",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/i05ReviewerHandoffState.mjs",
+      "expected": "a7ae35d9add3d3a10fc81cb330a05743bd0ad65ca3eaeb94ae3b632f471b2490",
+      "history": [
+        {
+          "iteration": "I05",
+          "before": null,
+          "after": "a7ae35d9add3d3a10fc81cb330a05743bd0ad65ca3eaeb94ae3b632f471b2490",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/i07Routes.js",
+      "expected": "8b6beb26141e16e8a52914abc1e8ebe287d9ac75516e9eefeb540b6ce3aedebb",
+      "history": [
+        {
+          "iteration": "I14",
+          "before": "f542eda9c0175ce8a0360df85a7ac7062d58d20929453bd68b5d748010ce3eb4",
+          "after": "8b6beb26141e16e8a52914abc1e8ebe287d9ac75516e9eefeb540b6ce3aedebb",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/i08Routes.js",
+      "expected": "4b895b182a321ff63445757e927cdafe37a343e6e3b92f7c670001c74eedb9ab",
+      "history": [
+        {
+          "iteration": "I14",
+          "before": "0e28d58eb99ea799cea6c4fca29e55b6e04a926297792987e7639206f694a83d",
+          "after": "4b895b182a321ff63445757e927cdafe37a343e6e3b92f7c670001c74eedb9ab",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/i13ModalAmounts.mjs",
+      "expected": "6cf334a333887bcb3b1716df434276c6346375ba3f9adbc60ade86bb02d82c8d",
+      "history": [
+        {
+          "iteration": "I13",
+          "before": null,
+          "after": "6cf334a333887bcb3b1716df434276c6346375ba3f9adbc60ade86bb02d82c8d",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/i14FinanceDocument.mjs",
+      "expected": "c9cc2625f0e927617a9a7591df2fe3391748655d7813f817ac749c1139772c0c",
+      "history": [
+        {
+          "iteration": "I14",
+          "before": null,
+          "after": "c9cc2625f0e927617a9a7591df2fe3391748655d7813f817ac749c1139772c0c",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/i14FinancePreviewApi.js",
+      "expected": "6358f8ea85e9d21dc89f0f51ea2bc215c6f4622e8b02f67de268c2e0495f9e76",
+      "history": [
+        {
+          "iteration": "I14",
+          "before": null,
+          "after": "6358f8ea85e9d21dc89f0f51ea2bc215c6f4622e8b02f67de268c2e0495f9e76",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/i15Routes.js",
+      "expected": "66dcf998042b27aef2004feed68b74c598a953a041f60f9acf2eb2d284de5c25",
+      "history": [
+        {
+          "iteration": "I13",
+          "before": "d43429245d8a3d76548f02ad4839b0de7de8202815ffd5bf8dc2abceb9909bb8",
+          "after": "66dcf998042b27aef2004feed68b74c598a953a041f60f9acf2eb2d284de5c25",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/pages/ErpPdFixV1I13GaModalPage.vue",
+      "expected": "6483b3020194f02967595b135897355c704bec7b23ac6fdde1a1aae276b351b9",
+      "history": [
+        {
+          "iteration": "I13",
+          "before": null,
+          "after": "6483b3020194f02967595b135897355c704bec7b23ac6fdde1a1aae276b351b9",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/pages/ErpPdFixV1I14FinanceApproverModalPage.vue",
+      "expected": "561b1c49b93883e33d3dfb55d72c8db5cfd170cca5a94ad1e0526a22edfacd12",
+      "history": [
+        {
+          "iteration": "I14",
+          "before": null,
+          "after": "561b1c49b93883e33d3dfb55d72c8db5cfd170cca5a94ad1e0526a22edfacd12",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/pages/ErpPdFixV1I14FinanceReviewerModalPage.vue",
+      "expected": "b0ace4ffbb69137b038ac9074a32834c67bfc0319bcd2ad0700d2e2eb04746af",
+      "history": [
+        {
+          "iteration": "I14",
+          "before": null,
+          "after": "b0ace4ffbb69137b038ac9074a32834c67bfc0319bcd2ad0700d2e2eb04746af",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/pages/PurchasingV2FinanceReviewerPage.vue",
+      "expected": "9f332a8ef30ead9168b9fc94d1acb01b420a6c98190ca3072b050e477534e229",
+      "history": [
+        {
+          "iteration": "I05",
+          "before": "0b04f589883a21db36b0c96ba309982f14d734d20e914bb457f22cadc0bb0d0b",
+          "after": "9f332a8ef30ead9168b9fc94d1acb01b420a6c98190ca3072b050e477534e229",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing-v2/pages/PurchasingV2RequestPage.vue",
+      "expected": "f37e40f4cc053982d696924ce9514c36e0caa4b52bf4617557b323c91baa25ec",
+      "history": [
+        {
+          "iteration": "I13",
+          "before": "14ea33b80fe8c91e681add8daff52ce0f94c84ba1179202d713f6b33cba47cf5",
+          "after": "f37e40f4cc053982d696924ce9514c36e0caa4b52bf4617557b323c91baa25ec",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing/lib/i06Prv2Bridge.mjs",
+      "expected": "e24a0cf9c34c27df1a3c02c7e1af4dc2004d873b4cad466bed7fc3cb10413573",
+      "history": [
+        {
+          "iteration": "I06",
+          "before": null,
+          "after": "e24a0cf9c34c27df1a3c02c7e1af4dc2004d873b4cad466bed7fc3cb10413573",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing/lib/i06Prv2BridgeApi.js",
+      "expected": "a48af285548605cd38cf7a84e12d2c94adceaa2e18c7d175a55efab9c94b2a0f",
+      "history": [
+        {
+          "iteration": "I06",
+          "before": null,
+          "after": "a48af285548605cd38cf7a84e12d2c94adceaa2e18c7d175a55efab9c94b2a0f",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing/lib/i12Prv2Api.js",
+      "expected": "7d9cb073565634f8810cfe51b3c72acea482f30cd39a28db8782bd6ff4ffc2ae",
+      "history": [
+        {
+          "iteration": "I12",
+          "before": null,
+          "after": "7d9cb073565634f8810cfe51b3c72acea482f30cd39a28db8782bd6ff4ffc2ae",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing/lib/i12Prv2Table.mjs",
+      "expected": "9f55deb782b66248e4621a2ed252dbff65c98a4678930e5a7d2184972fe89df5",
+      "history": [
+        {
+          "iteration": "I12",
+          "before": null,
+          "after": "9f55deb782b66248e4621a2ed252dbff65c98a4678930e5a7d2184972fe89df5",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing/pages/ErpPdFixV1I12Prv2FundRequestPage.vue",
+      "expected": "05458348b5da3fd6b217541af2e497b5537eb046ea01bb72f465a588ab31e699",
+      "history": [
+        {
+          "iteration": "I12",
+          "before": null,
+          "after": "05458348b5da3fd6b217541af2e497b5537eb046ea01bb72f465a588ab31e699",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing/pages/PurchasingFundRequestPage.vue",
+      "expected": "01c40d73790d6318cf5de2750e616e58c8902e07740d5af406f69be9df7d688c",
+      "history": [
+        {
+          "iteration": "I06",
+          "before": "1dca1c685bc5c03b46ff110d71d821cd7c9d8284b35f7338e33aca992a58c449",
+          "after": "01c40d73790d6318cf5de2750e616e58c8902e07740d5af406f69be9df7d688c",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/purchasing/route-modules/03-fund-request.js",
+      "expected": "64f18298908fdb8ab7eb375921d4d77b47d1c9d970fdfd60f3ee635f13a264a1",
+      "history": [
+        {
+          "iteration": "I12",
+          "before": "c6995350349bf98d3413959d0ffc23607bc15deccf79727e50631c6ca39406be",
+          "after": "64f18298908fdb8ab7eb375921d4d77b47d1c9d970fdfd60f3ee635f13a264a1",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/warehouse/layouts/WarehouseLayout.vue",
+      "expected": "69d0ab7ebfd7705e00ec629f21d8de150ac7b47612bd0e4dab4ec678b28e2747",
+      "history": [
+        {
+          "iteration": "I02",
+          "before": "cf779b8fcf84f74225ce19aa7662b896b804e2b7e2270254eac8879f874dd509",
+          "after": "69d0ab7ebfd7705e00ec629f21d8de150ac7b47612bd0e4dab4ec678b28e2747",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/warehouse/lib/warehouseHomeNavigation.mjs",
+      "expected": "5e4938f2ba1a19609408a800712d4e4fc7e85fe1fc5bffe42be795200f9a1e19",
+      "history": [
+        {
+          "iteration": "I02",
+          "before": null,
+          "after": "5e4938f2ba1a19609408a800712d4e4fc7e85fe1fc5bffe42be795200f9a1e19",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/modules/warehouse/pages/WarehouseV3HomePage.vue",
+      "expected": "066e92c6fef2ab0ca6de9d12891c98d4b6ea9dd8fb078faca1acd5a436500acd",
+      "history": [
+        {
+          "iteration": "I02",
+          "before": "bbe2707ee208085af413a53d1b520a7fde8d04cd4bf1fd3ff9b6eb657bd86704",
+          "after": "066e92c6fef2ab0ca6de9d12891c98d4b6ea9dd8fb078faca1acd5a436500acd",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/pages/UserManagementPage.vue",
+      "expected": "ca72586f2c3e3d8f7158c1fbabfef417bb523fca825c87a962ae2951f53b9aa6",
+      "history": [
+        {
+          "iteration": "I10",
+          "before": "0e4e233d7db542a385010e2a83061168834efc24529b2fbaa81e70a881626e0e",
+          "after": "ca72586f2c3e3d8f7158c1fbabfef417bb523fca825c87a962ae2951f53b9aa6",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/pages/V10RecipeI03Page.vue",
+      "expected": "1452a3f8319907355325cafa5e2fbf94f8510a2152c1b2f16ccd8170e379939c",
+      "history": [
+        {
+          "iteration": "I01",
+          "before": "11c9719faae1c4833cb1490f952e00426ee73d354e4c63b10fbdb12ab365031e",
+          "after": "1452a3f8319907355325cafa5e2fbf94f8510a2152c1b2f16ccd8170e379939c",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/src/pages/V17ChamberPortalPage.vue",
+      "expected": "e3cc9c802462bc2975fd61099ed6df123a2f1b7f5ec45d9e4ae4b023451bb38b",
+      "history": [
+        {
+          "iteration": "I03",
+          "before": "d8f73abd56347328be14acba2a16d7f586902b5b72f11ccdec631c7840bbad63",
+          "after": "e3cc9c802462bc2975fd61099ed6df123a2f1b7f5ec45d9e4ae4b023451bb38b",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/tests/i03HrMonitorCards.test.mjs",
+      "expected": "dc3ac083c5493c2c85414405a4177fdce9b68d80baa067ea3a952ba3fb5c90bb",
+      "history": [
+        {
+          "iteration": "I03",
+          "before": null,
+          "after": "dc3ac083c5493c2c85414405a4177fdce9b68d80baa067ea3a952ba3fb5c90bb",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/tests/v10BulkRecipePublish.test.mjs",
+      "expected": "c748f8939a7699e6e4a98ce02809d5f9a613f807acfca7ff3b0e2cad7a6f7df9",
+      "history": [
+        {
+          "iteration": "I01",
+          "before": null,
+          "after": "c748f8939a7699e6e4a98ce02809d5f9a613f807acfca7ff3b0e2cad7a6f7df9",
+          "optionalIfAbsent": false
+        }
+      ]
+    },
+    {
+      "path": "frontend - Backoffice/tests/warehouseHomeNavigation.test.mjs",
+      "expected": "739d4851f1396905e2715c43ce78d64d865e4d0f51dbeb6cedd69a6b9fff3def",
+      "history": [
+        {
+          "iteration": "I02",
+          "before": null,
+          "after": "739d4851f1396905e2715c43ce78d64d865e4d0f51dbeb6cedd69a6b9fff3def",
+          "optionalIfAbsent": false
+        }
+      ]
+    }
+  ]
+}

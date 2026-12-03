@@ -18,7 +18,25 @@ final class FinanceTreasuryController extends Controller
     public function store(Request $r,string $type):JsonResponse{return response()->json(['data'=>$this->service->create($type,$this->payload($r),$r->user()?->id)],201);}
     public function update(Request $r,string $type,string $id):JsonResponse{return response()->json(['data'=>$this->service->update($id,$type,$this->payload($r),$r->user()?->id)]);}
     public function submit(Request $r,string $type,string $id):JsonResponse{return response()->json(['data'=>$this->service->submit($id,$type,$r->user()?->id)]);}
-    public function approve(Request $r,string $type,string $id):JsonResponse{return response()->json(['data'=>$this->service->approve($id,$type,$r->user()?->id)]);}
+    public function approve(Request $r,string $type,string $id):JsonResponse
+    {
+        // ERP-FZ10:BOOK-TRANSFER-PROOF — only approval of bank book transfer needs proof.
+        $proof = null;
+        if ($type === 'book_transfer') {
+            // Repeated approvals after commit remain idempotent without another upload.
+            $alreadyApproved = \Illuminate\Support\Facades\DB::table('finance_treasury_transactions')
+                ->where('id', $id)->where('transaction_type', $type)->where('status', 'APPROVED')->exists();
+            if ($alreadyApproved) return response()->json([
+                'data' => $this->service->approve($id, $type, $r->user()?->id),
+            ]);
+            $data = $r->validate([
+                'evidence' => ['required', 'file', 'max:5120', 'mimes:pdf,jpg,jpeg,png'],
+                'confirm_bank' => ['required', 'accepted'],
+            ]);
+            $proof = $data['evidence'];
+        }
+        return response()->json(['data' => $this->service->approve($id, $type, $r->user()?->id, $proof)]);
+    }
     public function reject(Request $r,string $type,string $id):JsonResponse{$d=$r->validate(['reason'=>'required|string|min:3|max:1000']);return response()->json(['data'=>$this->service->reject($id,$type,$d['reason'],$r->user()?->id)]);}
     public function cancel(Request $r,string $type,string $id):JsonResponse{return response()->json(['data'=>$this->service->cancel($id,$type,$r->user()?->id)]);}
     private function payload(Request $r):array{return $r->validate(['company_code'=>'required|string|max:20','marking'=>['nullable',Rule::in(['MARKING','UNMARKING'])],'transaction_date'=>'required|date','amount'=>'required|numeric|min:0.01','from_treasury_account_id'=>'nullable|string|size:26','to_treasury_account_id'=>'nullable|string|size:26','counter_account_id'=>'nullable|string|size:26','counterparty_name'=>'nullable|string|max:180','reference_number'=>'nullable|string|max:140','description'=>'nullable|string|max:2000','notes'=>'nullable|string|max:2000']);}

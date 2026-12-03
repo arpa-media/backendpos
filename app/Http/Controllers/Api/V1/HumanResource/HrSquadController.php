@@ -8,13 +8,17 @@ use App\Models\User;
 use App\Services\HrSquadUserWiringService;
 use App\Services\HumanResource\HrSquadLifecycleService;
 use App\Services\HumanResource\HrSquadAssignmentSyncService;
+use App\Services\HumanResource\HrSquadIdentitySyncService;
+use App\Services\HumanResource\HrAssignmentScopeService;
 use App\Services\Support\SimpleXlsxService;
 use App\Services\UserManagementService;
+use App\Support\HrV4\SquadOutletCodeMap;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
@@ -27,6 +31,7 @@ class HrSquadController extends Controller
     private const TIER_TABLE = 'HR_salary_tiers';
 
     private ?array $outletLookup = null;
+    private ?SquadOutletCodeMap $spreadsheetOutletCodes = null;
 
     public function __construct(
         private readonly UserManagementService $userManagement,
@@ -34,6 +39,8 @@ class HrSquadController extends Controller
         private readonly SimpleXlsxService $xlsx,
         private readonly HrSquadLifecycleService $lifecycle,
         private readonly HrSquadAssignmentSyncService $assignmentSync,
+        private readonly HrSquadIdentitySyncService $identitySync,
+        private readonly HrAssignmentScopeService $assignmentScope,
     ) {
     }
 
@@ -399,23 +406,35 @@ class HrSquadController extends Controller
             $payload['photo_path'] = $newPhotoPath;
         }
 
-        $assignmentChanged = trim((string) ($item->assignment ?? '')) !== trim((string) ($payload['assignment'] ?? ''))
-            || trim((string) ($item->position_name ?? '')) !== trim((string) ($payload['position_name'] ?? ''));
         $assignmentResult = null;
+        $identityResult = null;
         $provisioning = null;
         try {
-            DB::transaction(function () use ($request, $item, $payload, $assignmentChanged, &$assignmentResult, &$provisioning) {
+            DB::transaction(function () use ($request, $item, $payload, &$assignmentResult, &$identityResult, &$provisioning) {
             // Serialize concurrent Edit/Generate operations for the same Squad.
             $locked = DB::table(self::TABLE)->where('id', $item->id)->whereNull('deleted_at')->lockForUpdate()->first();
             if (! $locked) {
                 throw \Illuminate\Validation\ValidationException::withMessages(['squad' => ['Data Squad tidak ditemukan.']]);
             }
+            // ERP-V4 I06: NISJ on Data Squad is authoritative for the connected
+            // User/Employee. All three identities change in this SAME DB transaction.
+            // A duplicate or ambiguous link aborts everything before writing Squad.
+            $oldNisj = trim((string) ($locked->nisj ?? ''));
+            $newNisj = trim((string) ($payload['nisj'] ?? ''));
+            $nisjChanged = $oldNisj !== $newNisj;
+            if ($nisjChanged) {
+                $identityResult = $this->identitySync->synchronize($locked, $newNisj);
+            }
+            $assignmentChanged = trim((string) ($locked->assignment ?? '')) !== trim((string) ($payload['assignment'] ?? ''))
+                || trim((string) ($locked->position_name ?? '')) !== trim((string) ($payload['position_name'] ?? ''));
             DB::table(self::TABLE)->where('id', $item->id)->update(array_merge($payload, [
+                'nisj' => $newNisj,
                 'updated_at' => Carbon::now(),
             ]));
             $this->squadWiring->wireSquadByNisj($item->id);
-            if ($assignmentChanged) {
-                // Preserve I04 synchronization and its transactional rollback guard.
+            if ($assignmentChanged || ($nisjChanged && trim((string) ($payload['assignment'] ?? '')) !== '')) {
+                // Reuse existing historized Personal Assignment synchronization.
+                // Strict mode rolls back NISJ + Squad when assignment is unsafe.
                 $assignmentResult = $this->assignmentSync->synchronize($item->id, true, true);
             }
             // I07: Editing an existing Squad also guarantees a login account.
@@ -444,12 +463,117 @@ class HrSquadController extends Controller
             Storage::disk('public')->delete((string) $item->photo_path);
         }
 
+        if ($identityResult && ($identityResult['changed'] ?? false)) {
+            Log::info('erp_v4_i06_squad_nisj_changed', [
+                'actor_id' => (string) ($request->user()?->id ?? ''),
+                'squad_id' => (string) $item->id,
+                'previous_nisj' => $identityResult['old_nisj'],
+                'new_nisj' => $identityResult['new_nisj'],
+                'user_id' => $identityResult['user_id'],
+                'employee_id' => $identityResult['employee_id'],
+                'occurred_at' => now()->toIso8601String(),
+            ]);
+        }
         $fresh = DB::table(self::TABLE)->where('id', $item->id)->first();
         return ApiResponse::ok([
             ...$this->formatSquad($fresh),
+            'nisj_identity_sync' => $identityResult,
             'personalia_assignment_sync' => $assignmentResult,
             'user_provisioning' => $provisioning,
         ], 'Data Squad diperbarui, Personalia Assignment diselaraskan, dan Data User dipastikan terhubung.');
+    }
+
+    /** ERP-V4 I06: safe, bounded preview of Data Squad -> Personal Assignment. */
+    public function previewAssignmentSync(Request $request)
+    {
+        $data = $request->validate(['after_id' => ['nullable', 'integer', 'min:0']]);
+        $afterId = (int) ($data['after_id'] ?? 0);
+        $references = $this->allowedAssignmentReferences($request);
+        $query = DB::table(self::TABLE)->whereNull('deleted_at')->where('id', '>', $afterId)
+            ->orderBy('id')->limit(26);
+        if ($references === []) {
+            $query->whereRaw('1 = 0');
+        } else {
+            $query->whereIn('assignment', $references);
+        }
+        $rows = $query->get(['id', 'nisj', 'full_name', 'assignment', 'position_name']);
+        $hasMore = $rows->count() > 25;
+        $slice = $rows->take(25);
+        $items = $slice->map(function ($squad): array {
+            try {
+                return [
+                    'squad_id' => (int) $squad->id,
+                    'full_name' => (string) $squad->full_name,
+                    'nisj' => (string) ($squad->nisj ?? ''),
+                    ...$this->assignmentSync->synchronize((int) $squad->id, false, false),
+                ];
+            } catch (\Throwable $e) {
+                return ['squad_id' => (int) $squad->id, 'full_name' => (string) $squad->full_name,
+                    'nisj' => (string) ($squad->nisj ?? ''), 'status' => 'blocked', 'reason' => 'Preview tidak aman: '.$e->getMessage()];
+            }
+        })->values()->all();
+        return ApiResponse::ok([
+            'items' => $items,
+            'has_more' => $hasMore,
+            'next_cursor' => $hasMore ? (int) $slice->last()->id : null,
+            'batch_size' => 25,
+        ], 'Preview tidak mengubah data.');
+    }
+
+    /** ERP-V4 I06: explicit apply only for the exact reviewed batch. */
+    public function applyAssignmentSync(Request $request)
+    {
+        $data = $request->validate([
+            'squad_ids' => ['required', 'array', 'min:1', 'max:25'],
+            'squad_ids.*' => ['required', 'integer', 'distinct', 'min:1'],
+        ]);
+        $references = $this->allowedAssignmentReferences($request);
+        $allowedIds = $references === [] ? [] : DB::table(self::TABLE)
+            ->whereNull('deleted_at')->whereIn('assignment', $references)
+            ->whereIn('id', $data['squad_ids'])->pluck('id')->map(fn ($v) => (int) $v)->all();
+        $results = [];
+        foreach ($data['squad_ids'] as $requestedId) {
+            $id = (int) $requestedId;
+            if (! in_array($id, $allowedIds, true)) {
+                $result = ['squad_id' => $id, 'status' => 'blocked', 'reason' => 'Squad tidak ditemukan atau di luar scope outlet akun.'];
+            } else {
+                try {
+                    // Guard scope AGAIN with a locked Squad inside the same transaction.
+                    // A concurrent transfer cannot turn a previously allowed ID into
+                    // an unauthorized outlet before assignment synchronization.
+                    $result = DB::transaction(function () use ($id, $references) {
+                        $current = DB::table(self::TABLE)->where('id', $id)->whereNull('deleted_at')
+                            ->lockForUpdate()->first(['id', 'assignment']);
+                        if (! $current || ! in_array(trim((string) ($current->assignment ?? '')), $references, true)) {
+                            return ['squad_id' => $id, 'status' => 'blocked', 'reason' => 'Assignment Squad berubah atau tidak termasuk scope outlet.'];
+                        }
+                        return $this->assignmentSync->synchronize($id, true, false);
+                    }, 3);
+                } catch (\Throwable $e) {
+                    Log::warning('erp_v4_i06_assignment_sync_failed', ['squad_id' => $id, 'actor_id' => (string) ($request->user()?->id ?? ''), 'error' => $e->getMessage()]);
+                    $result = ['squad_id' => $id, 'status' => 'failed', 'reason' => 'Gagal menyinkronkan. Periksa log aplikasi.'];
+                }
+            }
+            $results[] = $result;
+            Log::info('erp_v4_i06_assignment_sync', [
+                'actor_id' => (string) ($request->user()?->id ?? ''), 'squad_id' => $id,
+                'status' => (string) ($result['status'] ?? 'failed'),
+                'action' => (string) ($result['action'] ?? ''),
+                'occurred_at' => now()->toIso8601String(),
+            ]);
+        }
+        return ApiResponse::ok(['items' => $results, 'processed' => count($results)], 'Batch sinkronisasi diproses sesuai hasil per baris.');
+    }
+
+    /** References resolved on the SERVER; a requested outlet is never trusted. */
+    private function allowedAssignmentReferences(Request $request): array
+    {
+        return $this->assignmentScope->allowedOutletQuery($request)
+            ->get(['id', 'code', 'name', 'hr_outlet_id'])
+            ->flatMap(static fn ($outlet) => [(string) $outlet->id, (string) ($outlet->code ?? ''),
+                (string) ($outlet->name ?? ''), (string) ($outlet->hr_outlet_id ?? '')])
+            ->map(static fn ($value) => trim($value))
+            ->filter(static fn ($value) => $value !== '')->unique()->values()->all();
     }
 
     public function destroy(Request $request, string $id)
@@ -554,7 +678,8 @@ class HrSquadController extends Controller
 
         $this->applyStatusScope($query, $status);
         if ($outlet !== '') {
-            $query->where('assignment', 'like', "%{$outlet}%");
+            // Match the regular Data Squad filter, including legacy references.
+            $this->applyOutletFilter($query, $outlet);
         }
         if ($search !== '') {
             $query->where(function ($q) use ($search) {
@@ -803,7 +928,14 @@ class HrSquadController extends Controller
                 }
 
                 $existing = $this->findExistingSquadForImport(['nisj' => $nisj]);
-                $mapped = $this->mapImportData($data, $existing !== null);
+                $dataForMapping = $data;
+                if (array_key_exists('assignment', $dataForMapping)) {
+                    $dataForMapping['assignment'] = $this->spreadsheetOutletCodeMap()->forImport(
+                        $dataForMapping['assignment'],
+                        $existing?->assignment
+                    );
+                }
+                $mapped = $this->mapImportData($dataForMapping, $existing !== null);
 
                 $emailResolution = $this->resolveImportEmailAvailability(
                     $mapped['email'] ?? null,
@@ -1469,6 +1601,19 @@ class HrSquadController extends Controller
         });
     }
 
+    /** Live outlets.code is the Excel identity; HR_squads.assignment remains intact. */
+    private function spreadsheetOutletCodeMap(): SquadOutletCodeMap
+    {
+        if ($this->spreadsheetOutletCodes === null) {
+            $outlets = Schema::hasTable('outlets')
+                ? DB::table('outlets')->orderBy('name')->get(['id', 'hr_outlet_id', 'code', 'name'])
+                : [];
+            $this->spreadsheetOutletCodes = new SquadOutletCodeMap($outlets);
+        }
+
+        return $this->spreadsheetOutletCodes;
+    }
+
     private function resolveAssignmentName($assignment): ?string
     {
         $value = trim((string) $assignment);
@@ -1711,7 +1856,8 @@ class HrSquadController extends Controller
         $roleId = $this->resolveProvisionAccessRoleId($pick('access_role_id'), $squad);
         $levelId = $this->resolveProvisionAccessLevelId($pick('access_level_id'), $squad, $outletId);
 
-        $created = $this->userManagement->createUser($actor, [
+        // I05: delegated HR onboarding cannot alter the actor's chamber permissions.
+        $created = $this->userManagement->createUserForHrSquad($actor, [
             'name' => trim((string) $pick('name', $squad->full_name ?? $nisj)) ?: $nisj,
             'email' => $this->availableUserEmail($pick('email', $squad->email ?? null), $nisj),
             'username' => $this->availableUsername($pick('username', $nisj), $nisj),
@@ -1902,7 +2048,7 @@ class HrSquadController extends Controller
             '10012500001', 'CONTOH SQUAD', 'CONTOH', '3573xxxxxxxxxxxx', 'Alamat lengkap',
             'MALANG', '1998-01-31', 'Laki-Laki', 'Islam', 'SMA', 'Belum Menikah', '0',
             '62812xxxx', 'contoh@email.com', 'active', 'OFFICIAL', 'BCA', '1234567890',
-            '', '', '', '0', 'SPT', now()->toDateString(), '', 'Outlet A', '', '', 'BARISTA',
+            '', '', '', '0', 'SPT', now()->toDateString(), '', $this->spreadsheetOutletCodeMap()->exampleCode(), '', '', 'BARISTA',
             'TIER 1', '5000000', '200000', '104', '25000', '0', '0', '0', '0', '0', 'SQUAD', '3',
         ];
     }
@@ -2165,7 +2311,7 @@ class HrSquadController extends Controller
             'salary_tier_name' => ['salary_tier_name', 'tier'],
             'contract_start_date' => ['contract_start_date', 'join_date'],
             'contract_end_date' => ['contract_end_date', 'resign_date'],
-            'assignment' => ['assignment', 'assignment_id'],
+            'assignment' => ['assignment', 'assignment_id', 'outlet_code', 'kode_outlet'],
             'minute_deduction' => ['minute_deduction', 'basic_cut'],
             'hourly_overtime' => ['hourly_overtime', 'basic_ovt'],
             'bonus' => ['bonus', 'bonus1'],
@@ -2203,7 +2349,7 @@ class HrSquadController extends Controller
             $row->contract_type ?? '',
             $row->contract_start_date ?? '',
             $row->contract_end_date ?? '',
-            $row->assignment ?? '',
+            $this->spreadsheetOutletCodeMap()->codeForExport($row->assignment ?? ''),
             $row->chamber_name ?? '',
             $row->division_name ?? '',
             $row->position_name ?? '',
@@ -2595,6 +2741,14 @@ class HrSquadController extends Controller
     {
         $message = $exception->getMessage();
         $lower = strtolower($message);
+
+        if (str_starts_with($message, 'I04_ASSIGNMENT_OUTLET: ')) {
+            return [
+                'column' => 'assignment',
+                'message' => substr($message, strlen('I04_ASSIGNMENT_OUTLET: ')),
+                'technical_message' => $message,
+            ];
+        }
 
         $rules = [
             ['needle' => 'hr_squads_nisj_unique', 'column' => 'nisj', 'message' => 'NISJ sudah dipakai Data Squad lain. Pastikan satu NISJ hanya muncul satu kali.'],

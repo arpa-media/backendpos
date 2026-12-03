@@ -16,6 +16,7 @@ use App\Models\User;
 use App\Models\UserReportOutletAssignment;
 use App\Models\UserAccessAssignment;
 use App\Support\UserManagementCatalog;
+use App\Support\ErpFixV1I10LegacyMatrixCatalog;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -77,13 +78,18 @@ class UserManagementService
         return $assignment->load(['role.userType', 'level']);
     }
 
-    public function buildSessionAccess(User $user): array
+    public function buildSessionAccess(User $user, ?UserAccessAssignment $knownAssignment = null, bool $readOnly = false): array
     {
-        // I11-HF03: Console is canonical and must be repaired before the
-        // runtime access snapshot is generated. Exact role+level rows override
-        // base rows, so recovery covers both levels for Administrator.
-        app(\App\Services\Console\ConsoleCanonicalAccessRecoveryService::class)->ensureReady();
-        $assignment = $this->ensureAccessAssignment($user);
+        // ERP-FIX-V1-I02: resolving Access Matrix visibility may not repair
+        // Console catalog/permissions as a hidden side effect. Catalog recovery
+        // is a separate explicit maintenance workflow, not an access read.
+        $assignment = $knownAssignment ?? ($readOnly
+            ? UserAccessAssignment::query()->with(['role.userType', 'level'])->firstWhere('user_id', $user->getKey())
+            : $this->ensureAccessAssignment($user));
+        if ($assignment === null) {
+            // Fail closed: an absent Matrix assignment grants no portal/menu.
+            return ['role' => null, 'user_type' => null, 'level' => null, 'portals' => [], 'menus' => []];
+        }
         $roleId = $assignment->access_role_id;
         $levelId = $assignment->access_level_id;
 
@@ -155,9 +161,11 @@ class UserManagementService
             $portalCode = strtolower((string) ($menu->portal?->code ?? ''));
             $portalVisible = in_array($portalCode, $visiblePortalCodes, true);
             $standaloneHiddenAccess = $this->menuAllowsHiddenPortalAccess($menu);
-            $isPortalLandingMenu = $this->isPortalLandingMenu($menu, $portalCode);
-            $canView = (($portalVisible || $standaloneHiddenAccess) && (bool) ($effective['can_view'] ?? false))
-                || ($portalVisible && $isPortalLandingMenu);
+            // I02: landing routes are not exempt from explicit Matrix menu View.
+            // An available portal must never manufacture a missing menu grant.
+            $isLegacyPolicy = ErpFixV1I10LegacyMatrixCatalog::isPolicyPath((string) $menu->path);
+            $canView = ! $isLegacyPolicy && ($portalVisible || $standaloneHiddenAccess)
+                && (bool) ($effective['can_view'] ?? false);
 
             return [
                 'id' => (string) $menu->id,
@@ -168,9 +176,9 @@ class UserManagementService
                 'portal_code' => $portalCode,
                 'portal_name' => (string) ($menu->portal?->name ?? ''),
                 'can_view' => $canView,
-                'can_create' => $portalVisible && (bool) ($effective['can_create'] ?? false),
+                'can_create' => ! $isLegacyPolicy && $portalVisible && (bool) ($effective['can_create'] ?? false),
                 'can_edit' => $portalVisible && (bool) ($effective['can_edit'] ?? false),
-                'can_delete' => $portalVisible && (bool) ($effective['can_delete'] ?? false),
+                'can_delete' => ! $isLegacyPolicy && $portalVisible && (bool) ($effective['can_delete'] ?? false),
                 // STOCK-HPP-ITERASI-01: keep permission metadata inside the
                 // session snapshot so PermissionOrSnapshot and the frontend
                 // can honor Access Matrix changes immediately, even before a
@@ -182,7 +190,8 @@ class UserManagementService
             ];
         })->values()->all();
 
-        $menuSnapshots = $this->augmentOwnerOverviewDetailMenu($menuSnapshots, $assignment);
+        // ERP-FIX-V1-I02: do not synthesize Owner Overview View for ADMIN.
+        // The existing Access Matrix owner-overview-detail-sales row decides.
         $menuSnapshots = $this->prioritizePosDashboardMenu($menuSnapshots, $assignment);
 
         return [
@@ -239,20 +248,6 @@ class UserManagementService
         return in_array(strtolower($portalCode), ['finance', 'pos', 'attendance'], true);
     }
 
-    private function isPortalLandingMenu(AccessMenu $menu, string $portalCode): bool
-    {
-        $path = '/' . ltrim((string) $menu->path, '/');
-        $code = strtolower((string) $menu->code);
-        $portalCode = strtolower($portalCode);
-
-        if ($portalCode === '') {
-            return false;
-        }
-
-        return $path === "/portal/{$portalCode}/dashboard"
-            || $code === "{$portalCode}-dashboard";
-    }
-
     private function menuAllowsHiddenPortalAccess(AccessMenu $menu): bool
     {
         $code = strtolower((string) $menu->code);
@@ -262,95 +257,42 @@ class UserManagementService
             || $path === '/owner-overview/detail-sales';
     }
 
-    private function augmentOwnerOverviewDetailMenu(array $menuSnapshots, UserAccessAssignment $assignment): array
-    {
-        if (! $this->shouldImplicitOwnerOverviewDetailAccess($assignment, $menuSnapshots)) {
-            return $menuSnapshots;
-        }
-
-        foreach ($menuSnapshots as $index => $menu) {
-            if ((string) ($menu['path'] ?? '') !== '/owner-overview/detail-sales') {
-                continue;
-            }
-
-            $menuSnapshots[$index]['can_view'] = true;
-            $menuSnapshots[$index]['can_create'] = false;
-            $menuSnapshots[$index]['can_edit'] = false;
-            $menuSnapshots[$index]['can_delete'] = false;
-            $menuSnapshots[$index]['permission_view'] = (string) ($menuSnapshots[$index]['permission_view'] ?? 'owner_overview.sale_detail.view');
-
-            return $menuSnapshots;
-        }
-
-        $menuSnapshots[] = [
-            'id' => 'synthetic-owner-overview-detail-sales',
-            'code' => 'owner-overview-detail-sales',
-            'name' => 'Detail Sales',
-            'path' => '/owner-overview/detail-sales',
-            'portal_id' => null,
-            'portal_code' => 'owner-overview',
-            'portal_name' => 'Owner Overview',
-            'can_view' => true,
-            'can_create' => false,
-            'can_edit' => false,
-            'can_delete' => false,
-            'permission_view' => 'owner_overview.sale_detail.view',
-        ];
-
-        return $menuSnapshots;
-    }
-
-    private function shouldImplicitOwnerOverviewDetailAccess(UserAccessAssignment $assignment, array $menuSnapshots): bool
-    {
-        if (! $this->isAdministratorAssignment($assignment)) {
-            return false;
-        }
-
-        foreach ($menuSnapshots as $menu) {
-            if (strtolower((string) ($menu['portal_code'] ?? '')) !== 'omzet-report') {
-                continue;
-            }
-
-            if (! empty($menu['can_view'])) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private function isAdministratorAssignment(UserAccessAssignment $assignment): bool
-    {
-        return strtoupper((string) ($assignment->role?->code ?? '')) === 'ADMIN';
-    }
-
     public function syncUserPermissions(User $user, bool $forgetPermissionCache = true): array
     {
         $assignment = $this->ensureAccessAssignment($user);
-        $access = $this->buildSessionAccess($user);
+        $access = $this->buildSessionAccess($user, $assignment);
         $role = $assignment->role;
 
         // HOTFIX I11.01: the access snapshot already carries permission metadata.
         // Do not execute AccessMenu::find() once per visible menu (N+1) and do not
         // rebuild the same Access Matrix a second time after pivot synchronization.
         $permissionNames = $this->permissionNamesFromAccessSnapshot($access, $assignment);
-        $guard = config('auth.defaults.guard', 'web');
+        // Spatie business permissions use `web`; Sanctum authenticates tokens.
+        $guard = 'web';
         $availablePermissions = Permission::query()
             ->where('guard_name', $guard)
             ->whereIn('name', $permissionNames->all())
             ->pluck('name')
             ->all();
 
-        DB::transaction(function () use ($user, $role, $availablePermissions) {
-            // ERP POS FINAL I07-HF02: role synchronization is replacement based.
-            // A target Access Role without Spatie mapping must also clear a
-            // legacy role left by the previous assignment.
-            $user->syncRoles($role?->spatie_role_name ? [$role->spatie_role_name] : []);
-            $user->syncPermissions($availablePermissions);
-        });
+        // ERP-PERMISSION-V1-I05: explicit User Management mutations now reconcile
+        // only Matrix-owned pivot IDs under a subject lock. Foreign direct grants
+        // remain untouched; actual Matrix revocations still remove owned IDs.
+        // AuthController Backoffice login and GET /auth/me never invoke this writer.
+        $delta = app(\App\Services\Security\ErpPermissionV1I05MatrixReconciler::class)
+            ->reconcile([(string) $user->getKey()], (string) $assignment->access_role_id,
+                $assignment->access_level_id ? (string) $assignment->access_level_id : null,
+                $permissionNames->all(), true);
+        $changed = $delta['changed'] > 0;
 
-        if ($forgetPermissionCache) {
-            app(PermissionRegistrar::class)->forgetCachedPermissions();
+        if ($changed) {
+            $user->unsetRelation('roles');
+            $user->unsetRelation('permissions');
+            // All canonical chamber View/Process permissions were already
+            // reconciled atomically above. No post-sync approval re-grants.
+            if ($forgetPermissionCache) {
+                app(PermissionRegistrar::class)->forgetCachedPermissions();
+            }
         }
 
         return [
@@ -362,7 +304,14 @@ class UserManagementService
 
     private function permissionNamesFromAccessSnapshot(array $access, ?UserAccessAssignment $assignment = null): \Illuminate\Support\Collection
     {
+        // auth.me is a technical session capability, not a business grant.
+        // Every business permission below comes from the effective Matrix.
         $permissionNames = collect(['auth.me']);
+        // The Executive chamber normalizer verifies exact role/level and the
+        // same Matrix approval menus. This is a DENY filter, never a grant.
+        $matrixExecutiveApprovals = $assignment === null ? [] :
+            app(\App\Services\PurchasingV2\ErpV8I03Hf04ExecutivePermissionMatrix::class)
+                ->desiredForAssignment($assignment);
 
         foreach (($access['menus'] ?? []) as $menu) {
             if (($menu['can_view'] ?? false) && ! empty($menu['permission_view'])) {
@@ -379,29 +328,62 @@ class UserManagementService
             }
         }
 
-        if ($assignment && $this->shouldImplicitOwnerOverviewDetailAccess($assignment, $access['menus'] ?? [])) {
-            $permissionNames->push('owner_overview.sale_detail.view');
-        }
-
-        return $permissionNames
-            ->filter()
-            ->map(fn ($name) => (string) $name)
-            ->unique()
-            ->values();
+        // Normalize approval permissions only; never invent them from a role
+        // string or from the previous Spatie pivot state.
+        if ($assignment !== null) $assignment->loadMissing(['role', 'level']);
+        $hf06Role = (string) ($assignment?->role?->code ?? '');
+        $hf06Level = (string) ($assignment?->level?->code ?? '');
+        return collect(\App\Domain\PurchasingV2\ErpV8I03Hf06ApprovalPermissionNormalizer::reconcile(
+            $permissionNames->filter()->map(fn ($name) => (string) $name)->unique()->values()->all(),
+            $matrixExecutiveApprovals,
+            $hf06Role,
+            $hf06Level
+        ));
     }
 
-    public function updateUserAssignment(User $actor, User $subject, string $accessRoleId, ?string $accessLevelId): array
+    /**
+     * ERP-FIX-V1-I02: one read-only projection for Matrix/Spatie drift audits.
+     * No assignment, role, catalog, token, or permission is ever created here.
+     * Explicit User Management mutations still own pivot reconciliation.
+     *
+     * @return list<string>
+     */
+    public function matrixPermissionNamesForUser(User $user): array
     {
-        $this->assertActorCanAssignAccess($actor, $accessRoleId, $accessLevelId);
+        $assignment = UserAccessAssignment::query()
+            ->with(['role.userType', 'level'])
+            ->firstWhere('user_id', $user->getKey());
+        if ($assignment === null) return [];
 
-        $assignment = $this->ensureAccessAssignment($subject);
-        $assignment->fill([
-            'access_role_id' => $accessRoleId,
-            'access_level_id' => $accessLevelId,
-            'assigned_by_user_id' => $actor->id,
-        ])->save();
+        $access = $this->buildSessionAccess($user, $assignment, true);
+        return $this->permissionNamesFromAccessSnapshot($access, $assignment)
+            ->filter()->unique()->sort()->values()->all();
+    }
 
-        $sync = $this->syncUserPermissions($subject);
+    public function updateUserAssignment(User $actor, User $subject, string $accessRoleId, ?string $accessLevelId, bool $hrSquadProvision = false): array
+    {
+        // ERP UPDATE V4 I05: delegate only the creation of a NEW Squad login.
+        // Never extend this exception to edit/bulk role assignment of existing users.
+        if ($hrSquadProvision) {
+            if (! $subject->wasRecentlyCreated) {
+                throw ValidationException::withMessages(['access_role_id' => ['Delegasi HR hanya berlaku untuk pembuatan Data User baru.']]);
+            }
+            $this->assertHrSquadProvisionAuthority($actor, $accessRoleId);
+        } else {
+            $this->assertActorCanAssignAccess($actor, $accessRoleId, $accessLevelId);
+        }
+
+        // ERP-PERMISSION-V1-I05: keep assignment change and permission
+        // reconciliation atomic. A cross-guard safety stop rolls BOTH back.
+        $sync = DB::transaction(function () use ($subject, $accessRoleId, $accessLevelId, $actor) {
+            $assignment = $this->ensureAccessAssignment($subject);
+            $assignment->fill([
+                'access_role_id' => $accessRoleId,
+                'access_level_id' => $accessLevelId,
+                'assigned_by_user_id' => $actor->id,
+            ])->save();
+            return $this->syncUserPermissions($subject);
+        }, 3);
         $freshSubject = $subject->fresh([
             'employee.assignment.outlet',
             'outlet',
@@ -631,7 +613,7 @@ class UserManagementService
 
             // Synchronize permissions once per unique target combination, not once per user.
             foreach ($syncGroups as $group) {
-                $this->syncUserIdsForAccessPlan($group['user_ids'], $group['role_id'], $group['level_id'], false);
+                $this->syncUserIdsForAccessPlan($group['user_ids'], $group['role_id'], $group['level_id'], false, true);
             }
 
             return [
@@ -646,6 +628,49 @@ class UserManagementService
         $result['current_actor_session'] = $this->currentSessionSnapshot($freshActor);
 
         return $result;
+    }
+
+    /**
+     * ERP UPDATE V4 I05 — delegated onboarding, NOT portal/chamber access.
+     * Human Resource staff with a visible Data Squad menu and Create/Edit right
+     * may provision a new user in a different chamber. The account receives only
+     * its own target role/level permissions from the unchanged Access Matrix.
+     * The delegating staff member does not inherit those permissions.
+     */
+    private function assertHrSquadProvisionAuthority(User $actor, string $targetAccessRoleId): void
+    {
+        $targetRole = AccessRole::query()->find($targetAccessRoleId);
+        if (! $targetRole || ! (bool) $targetRole->is_active) {
+            throw ValidationException::withMessages(['access_role_id' => ['Access Role tujuan tidak aktif atau tidak ditemukan.']]);
+        }
+
+        $actorAssignment = $this->ensureAccessAssignment($actor);
+        if (strtoupper(trim((string) ($actorAssignment->role?->code ?? ''))) === 'ADMIN') {
+            return; // existing Administrator capability, no new privilege
+        }
+
+        $targetCode = strtoupper(trim((string) $targetRole->code));
+        $targetSpatie = strtolower(trim((string) ($targetRole->spatie_role_name ?? '')));
+        // An HR provisioner must not create privileged Administrator accounts.
+        if (str_contains($targetCode, 'ADMIN') || in_array($targetCode, ['ROOT', 'SUPERUSER', 'SUPER_USER'], true)
+            || in_array($targetSpatie, ['admin', 'administrator', 'super-admin', 'super_admin', 'superadmin', 'root'], true)) {
+            throw ValidationException::withMessages(['access_role_id' => ['Hanya Administrator yang boleh membuat akun dengan hak Administrator.']]);
+        }
+
+        $access = $this->buildSessionAccess($actor);
+        $allowed = collect($access['menus'] ?? [])->contains(static function (array $menu): bool {
+            $matches = (string) ($menu['code'] ?? '') === 'hr-data-squad'
+                || (string) ($menu['path'] ?? '') === '/human-resource/data-squad';
+            return $matches && (string) ($menu['portal_code'] ?? '') === 'human-resource'
+                && (bool) ($menu['can_view'] ?? false)
+                && ((bool) ($menu['can_create'] ?? false) || (bool) ($menu['can_edit'] ?? false));
+        });
+
+        if (! $allowed) {
+            throw ValidationException::withMessages([
+                'access_role_id' => ['Akun Anda memerlukan akses View + Create/Edit pada Data Squad (Human Resource) untuk membuat Data User lintas chamber.'],
+            ]);
+        }
     }
 
     /**
@@ -703,7 +728,7 @@ class UserManagementService
 
         $accessRole = AccessRole::query()->find($roleId);
         if ($accessRole?->spatie_role_name) {
-            $guard = config('auth.defaults.guard', 'web');
+            $guard = 'web';
             $spatieRole = SpatieRole::query()
                 ->where('name', $accessRole->spatie_role_name)
                 ->where('guard_name', $guard)
@@ -744,13 +769,17 @@ class UserManagementService
             ];
         })->values()->all();
 
-        DB::table('access_role_portal_permissions')->upsert(
-            $payload,
-            ['id'],
-            ['can_view', 'updated_at']
-        );
-
-        return $this->syncUsersForAccessScope($roleId, $levelId);
+        // ERP-PERMISSION-V1-I05: failed authorization/pivot reconciliation
+        // must not leave the Access Matrix partially committed.
+        return DB::transaction(function () use ($payload, $roleId, $levelId) {
+            DB::table('access_role_portal_permissions')->upsert(
+                $payload,
+                ['id'],
+                ['can_view', 'updated_at']
+            );
+    
+            return $this->syncUsersForAccessScope($roleId, $levelId);
+        }, 3);
     }
 
     public function upsertMenuPermissions(string $roleId, ?string $levelId, array $rows): int
@@ -758,6 +787,30 @@ class UserManagementService
         if (empty($rows)) {
             return 0;
         }
+
+        // I10-HF01: policy-only catalog rows have one dimension: Edit grants
+        // the named approval/override permission. View/Create/Delete must
+        // never expose a synthetic card or grant unrelated capabilities.
+        // Validate server-side: UI checkbox restrictions are not a security gate.
+        $candidateIds = collect($rows)->pluck('menu_id')->filter()->unique()->values()->all();
+        $policyIds = AccessMenu::query()->whereIn('id', $candidateIds)
+            ->get(['id', 'path'])
+            ->filter(static fn (AccessMenu $menu): bool => ErpFixV1I10LegacyMatrixCatalog::isPolicyPath((string) $menu->path))
+            ->pluck('id')->map(static fn ($id): string => (string) $id)->flip();
+        foreach ($rows as $row) {
+            if (! $policyIds->has((string) ($row['menu_id'] ?? ''))) continue;
+            if (! empty($row['can_view']) || ! empty($row['can_create']) || ! empty($row['can_delete'])) {
+                throw ValidationException::withMessages([
+                    'rows' => ['Policy-only Matrix: hanya Edit yang dapat diaktifkan untuk approval/override legacy.'],
+                ]);
+            }
+        }
+
+        // ERP V8 I08: reject newly written cross-chamber approval Matrix grants,
+        // including direct API calls and bulk writes. Existing grants remain
+        // untouched until an admin intentionally edits/cleans them.
+        app(\App\Domain\PurchasingV2\ErpV8I08ApprovalMatrixWritePolicy::class)
+            ->assertRows($roleId, $levelId, $rows);
 
         $menuIds = collect($rows)->pluck('menu_id')->filter()->unique()->values();
         $existing = AccessRoleMenuPermission::query()
@@ -784,13 +837,17 @@ class UserManagementService
             ];
         })->values()->all();
 
-        DB::table('access_role_menu_permissions')->upsert(
-            $payload,
-            ['id'],
-            ['can_view', 'can_create', 'can_edit', 'can_delete', 'updated_at']
-        );
-
-        return $this->syncUsersForAccessScope($roleId, $levelId);
+        // ERP-PERMISSION-V1-I05: failed authorization/pivot reconciliation
+        // must not leave the Access Matrix partially committed.
+        return DB::transaction(function () use ($payload, $roleId, $levelId) {
+            DB::table('access_role_menu_permissions')->upsert(
+                $payload,
+                ['id'],
+                ['can_view', 'can_create', 'can_edit', 'can_delete', 'updated_at']
+            );
+    
+            return $this->syncUsersForAccessScope($roleId, $levelId);
+        }, 3);
     }
 
     /**
@@ -825,108 +882,37 @@ class UserManagementService
         return $assignments->count();
     }
 
-    private function syncUserIdsForAccessPlan(array $userIds, string $roleId, ?string $levelId, bool $forgetPermissionCache = true): int
+    private function syncUserIdsForAccessPlan(array $userIds, string $roleId, ?string $levelId,
+        bool $forgetPermissionCache = true, bool $reassignRole = false): int
     {
         $ids = collect($userIds)->map(fn ($id) => (string) $id)->filter()->unique()->values();
-        if ($ids->isEmpty()) {
-            return 0;
-        }
-
-        // Build the effective Access Matrix once for this role+level combination.
-        $probeUserId = $ids->first();
-        $probeUser = User::query()->find($probeUserId);
-        if (! $probeUser) {
-            return 0;
-        }
+        if ($ids->isEmpty()) return 0;
+        // The effective matrix is shared by this exact role+level group.
+        // No user/role pivot is changed by a menu-only Access Matrix edit.
+        $probeUser = User::query()->findOrFail((string) $ids->first());
         $assignment = $this->ensureAccessAssignment($probeUser);
-        $access = $this->buildSessionAccess($probeUser);
-        $permissionNames = $this->permissionNamesFromAccessSnapshot($access, $assignment);
-        $guard = config('auth.defaults.guard', 'web');
-        $permissionIds = Permission::query()
-            ->where('guard_name', $guard)
-            ->whereIn('name', $permissionNames->all())
-            ->pluck('id')
-            ->all();
-
-        $accessRole = AccessRole::query()->find($roleId);
-        $spatieRoleId = null;
-        if ($accessRole?->spatie_role_name) {
-            $spatieRoleId = SpatieRole::query()
-                ->where('guard_name', $guard)
-                ->where('name', $accessRole->spatie_role_name)
-                ->value('id');
-            if ($spatieRoleId === null) {
-                throw ValidationException::withMessages([
-                    'access_role_id' => ['Spatie role '.$accessRole->spatie_role_name.' belum tersedia untuk Access Role ini.'],
-                ]);
-            }
+        if ((string) $assignment->access_role_id !== $roleId
+            || (string) ($assignment->access_level_id ?? '') !== (string) ($levelId ?? '')) {
+            throw new \RuntimeException('Matrix probe assignment mismatched requested scope.');
         }
-
-        if ((bool) config('permission.teams', false)) {
-            // Preserve compatibility with installations that enable Spatie Teams.
-            User::query()->whereIn('id', $ids->all())->chunkById(100, function ($users) use ($accessRole, $permissionNames) {
-                foreach ($users as $user) {
-                    $user->syncRoles($accessRole?->spatie_role_name ? [$accessRole->spatie_role_name] : []);
-                    $user->syncPermissions($permissionNames->all());
-                }
-            });
-        } else {
-            $modelType = (new User())->getMorphClass();
-            $permissionPivot = config('permission.table_names.model_has_permissions', 'model_has_permissions');
-            $rolePivot = config('permission.table_names.model_has_roles', 'model_has_roles');
-
-            DB::transaction(function () use ($ids, $modelType, $permissionPivot, $rolePivot, $permissionIds, $spatieRoleId) {
-                foreach ($ids->chunk(250) as $chunk) {
-                    $chunkIds = $chunk->values()->all();
-
-                    DB::table($permissionPivot)
-                        ->where('model_type', $modelType)
-                        ->whereIn('model_id', $chunkIds)
-                        ->delete();
-
-                    if (! empty($permissionIds)) {
-                        $permissionRows = [];
-                        foreach ($chunkIds as $userId) {
-                            foreach ($permissionIds as $permissionId) {
-                                $permissionRows[] = [
-                                    'permission_id' => $permissionId,
-                                    'model_type' => $modelType,
-                                    'model_id' => $userId,
-                                ];
-                            }
-                        }
-                        foreach (array_chunk($permissionRows, 5000) as $insertRows) {
-                            DB::table($permissionPivot)->insertOrIgnore($insertRows);
-                        }
-                    }
-
-                    DB::table($rolePivot)
-                        ->where('model_type', $modelType)
-                        ->whereIn('model_id', $chunkIds)
-                        ->delete();
-
-                    if ($spatieRoleId !== null) {
-                        DB::table($rolePivot)->insertOrIgnore(array_map(fn ($userId) => [
-                            'role_id' => $spatieRoleId,
-                            'model_type' => $modelType,
-                            'model_id' => $userId,
-                        ], $chunkIds));
-                    }
-                }
-            });
-        }
-
-        if ($forgetPermissionCache) {
-            app(PermissionRegistrar::class)->forgetCachedPermissions();
-        }
-
+        $access = $this->buildSessionAccess($probeUser, $assignment);
+        $names = $this->permissionNamesFromAccessSnapshot($access, $assignment)->all();
+        app(\App\Services\Security\ErpPermissionV1I05MatrixReconciler::class)
+            ->reconcile($ids->all(), $roleId, $levelId, $names, $reassignRole);
+        if ($forgetPermissionCache) app(PermissionRegistrar::class)->forgetCachedPermissions();
         return $ids->count();
     }
 
 
-    public function createUser(User $actor, array $payload): array
+    /** Data Squad-only entry point: existing User Management stays protected. */
+    public function createUserForHrSquad(User $actor, array $payload): array
     {
-        return DB::transaction(function () use ($actor, $payload) {
+        return $this->createUser($actor, $payload, true);
+    }
+
+    public function createUser(User $actor, array $payload, bool $hrSquadProvision = false): array
+    {
+        return DB::transaction(function () use ($actor, $payload, $hrSquadProvision) {
             $targetNisj = $this->nullableString($payload['nisj'] ?? null);
             $matchingEmployee = $targetNisj !== null
                 ? Employee::query()->whereRaw('LOWER(TRIM(`nisj`)) = ?', [mb_strtolower(trim($targetNisj))])->lockForUpdate()->first()
@@ -1017,6 +1003,7 @@ class UserManagementService
                 $subject,
                 (string) ($payload['access_role_id'] ?? ''),
                 $this->nullableString($payload['access_level_id'] ?? null),
+                $hrSquadProvision,
             );
 
             $subject->refresh()->loadMissing([
@@ -1222,9 +1209,9 @@ class UserManagementService
         return User::query()->with(['accessAssignment.role.userType', 'accessAssignment.level', 'roles', 'outlet'])->orderBy('name')->get();
     }
 
-    public function currentSessionSnapshot(User $user): array
+    public function currentSessionSnapshot(User $user, ?array $prebuiltAccess = null): array
     {
-        return $this->getSessionSnapshot($user);
+        return $this->getSessionSnapshot($user, $prebuiltAccess);
     }
 
     public function currentPosSessionSnapshot(User $user): array
@@ -1376,9 +1363,9 @@ class UserManagementService
         ];
     }
 
-    public function getSessionSnapshot(User $user): array
+    public function getSessionSnapshot(User $user, ?array $prebuiltAccess = null): array
     {
-        $access = $this->buildSessionAccess($user);
+        $access = $prebuiltAccess ?? $this->buildSessionAccess($user, null, true);
         $permissions = $user->getAllPermissions()->pluck('name')->values()->all();
         $visiblePortals = collect($access['portals'] ?? [])
             ->filter(fn ($portal) => !empty($portal['can_view']))
@@ -1402,7 +1389,7 @@ class UserManagementService
             return;
         }
 
-        $guard = (string) config('auth.defaults.guard', 'web');
+        $guard = 'web';
         $mappedSpatieRoles = AccessRole::query()
             ->whereNotNull('spatie_role_name')
             ->where('spatie_role_name', '!=', '')
@@ -1481,7 +1468,7 @@ class UserManagementService
         // otherwise fail with "Spatie role cashier belum tersedia". Keep the
         // role identity self-healing; concrete permissions remain governed by
         // the Access Matrix and direct permission synchronization below.
-        $guard = (string) config('auth.defaults.guard', 'web');
+        $guard = 'web';
         AccessRole::query()
             ->whereNotNull('spatie_role_name')
             ->where('spatie_role_name', '!=', '')
@@ -1517,65 +1504,8 @@ class UserManagementService
         }
 
         $this->syncCanonicalAccessMenus();
-        $this->ensureCanonicalConsoleAdminDefaults();
-    }
-
-    /**
-     * Console is operationally critical and must remain discoverable in the Access
-     * Matrix after a partial/fresh deployment. Only insert missing ADMIN defaults;
-     * never overwrite an explicitly disabled row.
-     */
-    private function ensureCanonicalConsoleAdminDefaults(): void
-    {
-        $portal = AccessPortal::query()->firstWhere('code', 'console');
-        $adminRole = AccessRole::query()->firstWhere('code', 'ADMIN');
-        if (! $portal || ! $adminRole) {
-            return;
-        }
-
-        $now = now();
-        if (! AccessRolePortalPermission::query()
-            ->where('access_role_id', $adminRole->id)
-            ->whereNull('access_level_id')
-            ->where('portal_id', $portal->id)
-            ->exists()) {
-            AccessRolePortalPermission::query()->create([
-                'id' => (string) Str::ulid(),
-                'access_role_id' => $adminRole->id,
-                'access_level_id' => null,
-                'portal_id' => $portal->id,
-                'can_view' => true,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ]);
-        }
-
-        AccessMenu::query()
-            ->where('portal_id', $portal->id)
-            ->whereIn('code', ['console-control-center', 'console-system-health', 'console-file-management', 'console-maintenance'])
-            ->get()
-            ->each(function (AccessMenu $menu) use ($adminRole, $now): void {
-                if (AccessRoleMenuPermission::query()
-                    ->where('access_role_id', $adminRole->id)
-                    ->whereNull('access_level_id')
-                    ->where('menu_id', $menu->id)
-                    ->exists()) {
-                    return;
-                }
-
-                AccessRoleMenuPermission::query()->create([
-                    'id' => (string) Str::ulid(),
-                    'access_role_id' => $adminRole->id,
-                    'access_level_id' => null,
-                    'menu_id' => $menu->id,
-                    'can_view' => true,
-                    'can_create' => (bool) $menu->permission_create,
-                    'can_edit' => (bool) $menu->permission_update,
-                    'can_delete' => (bool) $menu->permission_delete,
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ]);
-            });
+        // ERP-FIX-V1-I02: only explicit Access Matrix edits may grant Console
+        // View/Process. POS master provisioning must not seed admin entitlements.
     }
 
     private function syncCanonicalAccessMenus(): void

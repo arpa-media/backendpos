@@ -153,8 +153,13 @@ class OperationalSalesAnalyticController extends Controller
                     'timezone' => $timezone,
                     'current_date' => $currentDate,
                     'outlet_scope_name' => (string) ($scope['label'] ?? 'All Outlet'),
-                    'contract' => 'erp_pos_v10_i14_hourly_comparison',
-                ], $this->businessDateMeta($timezone)),
+                    'contract' => 'erp_v5_i10_hourly_exact_live',
+                ], $this->businessDateMeta($timezone), [
+                    // ERP V5 I10: filters-only advertises same raw source as full response.
+                    'business_date_source' => 'sales / TransactionDate exact resolver',
+                    'read_mode' => 'live',
+                    'hourly_materialized' => false,
+                ]),
             ]);
         }
 
@@ -166,24 +171,16 @@ class OperationalSalesAnalyticController extends Controller
             'timezone' => $timezone,
         ];
 
+        // ERP V5 I10: new namespace prevents reused materialized-cache payloads.
         $payload = AnalyticsResponseCache::remember(
-            'operational-sales-analytic.hourly.v8i08',
+            'operational-sales-analytic.hourly.v5-i10-exact-live',
             $cacheParams,
             fn () => $this->hourlyService->hourlyComparison($outletIds, $baselineDate, $timezone),
-            45,
+            15,
             (string) ($request->user()?->getAuthIdentifier() ?? ''),
         );
 
-        if (! ($payload['ready'] ?? false)) {
-            return ApiResponse::error(
-                'Data hourly historical belum selesai dimaterialisasi. Jalankan warm hourly di CLI/scheduler; request browser tidak melakukan backfill.',
-                'REPORT_HOURLY_SUMMARY_NOT_READY',
-                409,
-                [],
-                ['reporting_source' => $payload['reporting_source'] ?? []],
-            );
-        }
-
+        // ERP V5 I10: no 409 readiness gate; the raw-sales read model is authoritative.
         unset($payload['ready']);
         $payload['filters'] = [
             'date' => $baselineDate,
@@ -191,7 +188,10 @@ class OperationalSalesAnalyticController extends Controller
         ];
         $payload['filter_options'] = ['outlet_filters' => $outletOptions];
         $payload['meta'] = array_merge($payload['meta'] ?? [], $this->businessDateMeta($timezone), [
+            // ERP V5 I10: hourly page only; other reporting endpoints are unchanged.
             'outlet_scope_name' => (string) ($scope['label'] ?? 'All Outlet'),
+            'business_date_source' => 'sales / TransactionDate exact resolver',
+            'hourly_materialized' => false,
         ]);
 
         return ApiResponse::ok($payload);

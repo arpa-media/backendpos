@@ -24,6 +24,8 @@ class Sale extends Model
         'printed_queue_no',
         'printed_cashier_name',
         'printed_at',
+        'pricing_rule_version',
+        'original_paid_pricing_snapshot',
         'channel',
         'online_order_source',
         'status',
@@ -64,6 +66,8 @@ class Sale extends Model
     ];
 
     protected $casts = [
+        'pricing_rule_version' => 'integer',
+        'original_paid_pricing_snapshot' => 'array',
         'subtotal' => 'integer',
         'discount_value' => 'integer',
         'discount_amount' => 'integer',

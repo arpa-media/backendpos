@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1\Finance;
 
 use App\Http\Controllers\Controller;
 use App\Services\UserManagementService;
+use App\Services\Finance\FinanceOutletCashI20Service;
 use App\Support\BackofficeOutletScope;
 use App\Support\Finance\FinanceScopeResolver;
 use App\Support\FinanceOutletFilter;
@@ -102,17 +103,22 @@ class FinanceExpenseReportController extends Controller
     {
         $this->authorizeCapability($request, 'report.expense_request.view', 'can_view');
 
-        $validated = $request->validate(['q' => ['nullable', 'string', 'max:100']]);
+        $validated = $request->validate([
+            'q' => ['nullable', 'string', 'max:100'],
+            'outlet_id' => ['nullable', 'string', 'size:26'],
+        ]);
         $q = trim((string) ($validated['q'] ?? ''));
-        if (! Schema::hasTable('finance_chart_of_accounts')) {
+        $outlet = (string)($validated['outlet_id'] ?? '');
+        if ($outlet === '' || ! Schema::hasTable('finance_v11_company_coas')) {
             return response()->json(['data' => []]);
         }
-
-        $query = DB::table('finance_chart_of_accounts')
+        $company = $this->financeScope->companyForOutlet($outlet);
+        if (!$company) return response()->json(['data' => []]);
+        $query = DB::table('finance_v11_company_coas')
             ->select('id', 'code', 'name', 'account_type')
-            ->whereIn('account_type', ['EXPENSE', 'OTHER_EXPENSE']);
-        if (Schema::hasColumn('finance_chart_of_accounts', 'is_active')) $query->where('is_active', true);
-        if (Schema::hasColumn('finance_chart_of_accounts', 'is_postable')) $query->where('is_postable', true);
+            ->where('company_code', $company)
+            ->whereIn('account_type', ['EXPENSE', 'OTHER_EXPENSE'])
+            ->where('is_active', true)->where('is_header', false)->where('is_postable', true);
         if ($q !== '') {
             $query->where(fn ($inner) => $inner->where('code', 'like', "%{$q}%")->orWhere('name', 'like', "%{$q}%"));
         }
@@ -128,7 +134,10 @@ class FinanceExpenseReportController extends Controller
 
     public function storeHeader(Request $request): JsonResponse
     {
-        $this->authorizeCapability($request, 'report.expense_request.update', 'can_edit');
+        // I18: legacy PUT header must not let Report users bypass Finance request/review.
+        $this->authorizeFinanceBalanceChangeI18($request);
+        // I20: legacy PUT opening balance must not double-count an I20 top-up.
+        abort(409, 'Saldo tidak dapat diedit langsung. Finance harus memakai pencairan Request Saldo I20.');
 
         $validated = $request->validate([
             'date' => ['required', 'date_format:Y-m-d'],
@@ -149,7 +158,7 @@ class FinanceExpenseReportController extends Controller
         $validated = $this->validateItem($request);
         $scope = $this->singleOutletScope($request, $validated['outlet_filter'] ?? null);
         $report = $this->ensureReport($request, $validated['date'], $scope, null, false);
-        $coa = $this->resolveExpenseCoa((string) $validated['coa_code']);
+        $coa = $this->resolveExpenseCoa((string) $validated['coa_code'], (string)$scope['company_code']);
         $now = now();
         $userId = (string) ($request->user()?->getAuthIdentifier() ?? '');
 
@@ -159,7 +168,8 @@ class FinanceExpenseReportController extends Controller
             'entry_time' => $validated['entry_time'],
             'entry_at_utc' => $this->entryAtUtc($validated['date'], $validated['entry_time'], $scope['timezone']),
             'description' => trim((string) $validated['description']),
-            'account_id' => $coa['id'],
+            'account_id' => null,
+            'v11_coa_id' => $coa['id'],
             'coa_code' => $coa['code'],
             'coa_name' => $coa['name'],
             'amount' => (float) $validated['amount'],
@@ -170,6 +180,18 @@ class FinanceExpenseReportController extends Controller
             'created_at' => $now,
             'updated_at' => $now,
         ]);
+
+        // I19: any real expense invalidates an earlier "nihil" confirmation.
+        // The history is retained with revoked_at/revoked_by for auditing.
+        if (Schema::hasTable('finance_petty_cash_daily_confirmations_i19')) {
+            DB::table('finance_petty_cash_daily_confirmations_i19')
+                ->where('outlet_id', $scope['outlet_id'])->where('business_date', $validated['date'])
+                ->whereNull('revoked_at')->update([
+                    'revoked_at' => now(),
+                    'revoked_by' => $userId,
+                    'updated_at' => now(),
+                ]);
+        }
 
         $fresh = DB::table('finance_expense_reports')->where('id', $report->id)->first();
         return response()->json(['data' => $this->buildPayload($validated['date'], $scope, $fresh)]);
@@ -183,13 +205,14 @@ class FinanceExpenseReportController extends Controller
         $scope = $this->singleOutletScope($request, $validated['outlet_filter'] ?? null);
         $report = $this->ensureReport($request, $validated['date'], $scope, null, false);
         $this->assertItemMutable($item, (string) $report->id);
-        $coa = $this->resolveExpenseCoa((string) $validated['coa_code']);
+        $coa = $this->resolveExpenseCoa((string) $validated['coa_code'], (string)$scope['company_code']);
 
         DB::table('finance_expense_report_items')->where('id', $item)->where('report_id', $report->id)->update([
             'entry_time' => $validated['entry_time'],
             'entry_at_utc' => $this->entryAtUtc($validated['date'], $validated['entry_time'], $scope['timezone']),
             'description' => trim((string) $validated['description']),
-            'account_id' => $coa['id'],
+            'account_id' => null,
+            'v11_coa_id' => $coa['id'],
             'coa_code' => $coa['code'],
             'coa_name' => $coa['name'],
             'amount' => (float) $validated['amount'],
@@ -224,6 +247,24 @@ class FinanceExpenseReportController extends Controller
     }
 
 
+    private function authorizeFinanceBalanceChangeI18(Request $request): void
+    {
+        $user = $request->user();
+        abort_unless($user, 403);
+        $snapshot = $this->userManagement->currentSessionSnapshot($user);
+        $allowed = $user->can('finance.expense_report.post')
+            || collect($snapshot['permissions'] ?? [])->contains('finance.expense_report.post');
+        foreach (data_get($snapshot, 'access.menus', []) as $menu) {
+            if (!is_array($menu)) continue;
+            $path = '/'.ltrim(trim((string) ($menu['path'] ?? '')), '/');
+            if (rtrim(strtolower($path), '/') === '/finance/expense-report' && ($menu['can_edit'] ?? false) === true) {
+                $allowed = true;
+                break;
+            }
+        }
+        abort_unless($allowed, 403, 'Perubahan saldo Petty Cash hanya boleh dilakukan Finance. Gunakan Request Saldo.');
+    }
+
     private function authorizeCapability(Request $request, string $permission, string $matrixKey): void
     {
         abort_unless($this->hasCapability($request, $permission, $matrixKey), 403, 'Anda tidak memiliki akses Petty Cash untuk aksi ini.');
@@ -250,6 +291,7 @@ class FinanceExpenseReportController extends Controller
 
     private function assertItemMutable(string $itemId, string $reportId): void
     {
+        app(\App\Services\ErpV11\I18PettyCashPostingService::class)->assertExpenseMutable($itemId);
         if (! Schema::hasColumn('finance_expense_report_items', 'general_posting_id')) return;
 
         $row = DB::table('finance_expense_report_items')
@@ -330,7 +372,32 @@ class FinanceExpenseReportController extends Controller
             'marking' => null, 'note' => (string) ($report->note ?? ''), 'editable' => false,
         ]];
 
-        foreach ($items as $item) {
+        // Combine cash-in and expense rows by local business time so the running
+        // balance does not misleadingly show all top-ups before early expenses.
+        $topupsI20 = app(FinanceOutletCashI20Service::class)->topupsForDate($scope['outlet_id'], $date);
+        $totalTopupI20 = 0.0;
+        $eventsI20 = collect($items)->map(fn ($item) => [
+            'kind' => 'expense', 'at' => \App\Support\Finance\FinanceCashEventOrderI20::key((string) $item->entry_time, $scope['timezone'], 1), 'item' => $item,
+        ])->concat(collect($topupsI20)->map(fn ($topup) => [
+            'kind' => 'topup', 'at' => \App\Support\Finance\FinanceCashEventOrderI20::key((string) ($topup['time_local'] ?: '00:00'), $scope['timezone'], 0), 'topup' => $topup,
+        ]))->sortBy('at')->values();
+        foreach ($eventsI20 as $eventI20) {
+            if ($eventI20['kind'] === 'topup') {
+                $topupI20 = $eventI20['topup'];
+                $debit = (float) $topupI20['amount'];
+                $totalTopupI20 += $debit;
+                $balance += $debit;
+                $rows[] = [
+                    'id' => 'cash-i20:'.$topupI20['id'], 'type' => 'finance_topup', 'date' => $date,
+                    'time' => $topupI20['time_local'], 'outlet' => $scope['label'],
+                    'description' => 'Pencairan Petty Cash oleh Finance',
+                    'account_id' => null, 'coa_code' => null, 'coa_name' => null,
+                    'debit' => $debit, 'credit' => 0, 'balance' => round($balance, 2),
+                    'marking' => 'FINANCE_I20', 'note' => $topupI20['note'], 'editable' => false,
+                ];
+                continue;
+            }
+            $item = $eventI20['item'];
             $credit = (float) $item->amount;
             $balance -= $credit;
             $rows[] = [
@@ -357,6 +424,7 @@ class FinanceExpenseReportController extends Controller
                 'opening_source' => (string) ($report->opening_source ?? ''),
                 'suggested_opening_balance' => $this->openingPettyCash($date, $scope['outlet_id']),
                 'total_expense' => (float) $items->sum('amount'),
+                'total_topup' => round($totalTopupI20, 2),
                 'ending_balance' => $balance,
                 'posting_ready_rows' => $items->count(),
             ],
@@ -366,8 +434,12 @@ class FinanceExpenseReportController extends Controller
 
     private function resolvePreviewScope(Request $request, string $rawScope): array
     {
-        $authorized = BackofficeOutletScope::resolve($request, FinanceOutletFilter::FILTER_ALL, true);
-        $authorizedIds = array_values(array_filter(array_map('strval', $authorized['outlet_ids'] ?? [])));
+        // Read-only Finance report: all PT/outlets for users with VIEW.
+        // singleOutletScope() for CREATE/UPDATE/DELETE remains unchanged.
+        $authorizedIds = DB::table('finance_outlet_company_mappings as m')
+            ->join('outlets as o', 'o.id', '=', 'm.outlet_id')
+            ->where('m.is_active', true)->where('o.is_active', true)
+            ->pluck('m.outlet_id')->map(fn($id)=>(string)$id)->unique()->values()->all();
         $scope = strtoupper(trim($rawScope));
 
         if (str_starts_with($scope, 'OUTLET:')) {
@@ -377,7 +449,7 @@ class FinanceExpenseReportController extends Controller
             return ['label' => (string) ($name ?: 'Outlet'), 'outlet_ids' => [$id]];
         }
 
-        if (in_array($scope, ['BKJB', 'MDMF'], true) && Schema::hasTable('finance_outlet_company_mappings')) {
+        if (in_array($scope, ['BKJB', 'MDMF', 'APB'], true) && Schema::hasTable('finance_outlet_company_mappings')) {
             $ids = DB::table('finance_outlet_company_mappings')->where('company_code', $scope)->where('is_active', true)
                 ->pluck('outlet_id')->map(fn ($id) => (string) $id)->filter(fn ($id) => in_array($id, $authorizedIds, true))->values()->all();
             return ['label' => 'PT '.$scope, 'outlet_ids' => $ids];
@@ -388,16 +460,32 @@ class FinanceExpenseReportController extends Controller
 
     private function openingPettyCash(string $date, string $outletId): float
     {
+        // Carry forward yesterday's actual Petty Cash balance instead of taking
+        // a fresh manual Overhandle input on each new business date.
+        $previousDateI20 = CarbonImmutable::parse($date)->subDay()->toDateString();
+        $previousCashI20 = app(FinanceOutletCashI20Service::class)->one($outletId, $previousDateI20);
+        if ($previousCashI20['has_basis']) return (float) $previousCashI20['petty_cash_balance'];
+        // When Finance has already disbursed today, Overhandle may display that
+        // top-up as its current balance. It is NOT an opening amount: otherwise
+        // adding the I20 debit below would count the same request twice.
+        if (app(FinanceOutletCashI20Service::class)->topupsForDate($outletId, $date)) return 0.0;
         if (! Schema::hasTable('finance_overhandle_reports')) return 0;
         return (float) (DB::table('finance_overhandle_reports')->where('outlet_id', $outletId)
-            ->where('business_date', $date)->where('shift_type', 'opening')->value('petty_cash_amount') ?: 0);
+            ->where('business_date', $date)
+            ->whereIn('shift_type', ['report_1', 'opening'])
+            ->orderByRaw("CASE WHEN shift_type = 'report_1' THEN 0 ELSE 1 END")
+            ->value('petty_cash_amount') ?: 0);
     }
 
-    private function resolveExpenseCoa(string $code): array
+    private function resolveExpenseCoa(string $code, string $company): array
     {
-        $row = DB::table('finance_chart_of_accounts')->where('code', trim($code))->first();
+        if (!Schema::hasColumn('finance_expense_report_items', 'v11_coa_id')) {
+            throw ValidationException::withMessages(['coa_code' => 'Migration CoA V11 F12-B belum dijalankan.']);
+        }
+        $row = DB::table('finance_v11_company_coas')
+            ->where('company_code', strtoupper($company))->where('code', trim($code))->first();
         if (! $row) {
-            throw ValidationException::withMessages(['coa_code' => 'COA tidak ditemukan pada Chart of Account Finance.']);
+            throw ValidationException::withMessages(['coa_code' => 'CoA V11 tidak ditemukan pada PT outlet.']);
         }
         if (! in_array((string) $row->account_type, ['EXPENSE', 'OTHER_EXPENSE'], true)) {
             throw ValidationException::withMessages(['coa_code' => 'Expense Report hanya dapat menggunakan COA bertipe EXPENSE / OTHER_EXPENSE.']);
@@ -405,7 +493,7 @@ class FinanceExpenseReportController extends Controller
         if (property_exists($row, 'is_active') && ! $row->is_active) {
             throw ValidationException::withMessages(['coa_code' => 'COA sudah tidak aktif.']);
         }
-        if (property_exists($row, 'is_postable') && ! $row->is_postable) {
+        if ($row->is_header || ! $row->is_postable) {
             throw ValidationException::withMessages(['coa_code' => 'COA header/non-postable tidak dapat dipakai sebagai transaksi expense.']);
         }
 

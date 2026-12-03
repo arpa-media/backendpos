@@ -43,12 +43,14 @@ class SaleCancelRequest extends Model
         'decided_at',
         'decision_note',
         'void_items_snapshot',
+        'void_financial_snapshot',
     ];
 
     protected $casts = [
         'decided_at' => 'datetime',
         'void_item_ids' => 'array',
         'void_items_snapshot' => 'array',
+        'void_financial_snapshot' => 'array',
     ];
 
     public function sale()

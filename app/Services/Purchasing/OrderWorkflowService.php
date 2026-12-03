@@ -9,6 +9,7 @@ use App\Models\Purchasing\PurchaseOrderDocument;
 use App\Models\StockInventory\StockRequestTimeline;
 use App\Models\StockInventory\SupplierSource;
 use App\Models\User;
+use App\Services\Security\ErpFixV1I10MatrixAuthority;
 use App\Models\Warehouse\WarehouseStockRequest;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
@@ -285,6 +286,11 @@ class OrderWorkflowService
                 throw new HttpException(403, 'Anda tidak memiliki akses ke Request sumber Order ini.');
             }
 
+            // V18-I07-CEO-GA-REVIEW: new manual requests require reviewer stage I08 before any draft/order.
+            if ($fundRequest->source_key === null && (bool) data_get($fundRequest->source_payload, 'v18_i05_request_only', false)) {
+                throw new ConflictHttpException('Request V18 menunggu Review Purchasing I08. Draft Order tidak boleh dibuat dari route legacy.');
+            }
+
             if ($fundRequest->status !== FundRequest::STATUS_APPROVED) {
                 throw ValidationException::withMessages([
                     'fund_request_id' => ['Order hanya dapat dibuat dari Request yang sudah melalui Approval Chamber.'],
@@ -367,6 +373,11 @@ class OrderWorkflowService
                 ->with(['items', 'outlet', 'createdBy', 'approvedBy'])
                 ->lockForUpdate()
                 ->findOrFail((string) $request->id);
+
+            // V18-I07-CEO-GA-REVIEW: new manual requests require reviewer stage I08 before any draft/order.
+            if ($fundRequest->source_key === null && (bool) data_get($fundRequest->source_payload, 'v18_i05_request_only', false)) {
+                throw new ConflictHttpException('Request V18 menunggu Review Purchasing I08. Draft Order tidak boleh dibuat dari route legacy.');
+            }
 
             if ($fundRequest->status !== FundRequest::STATUS_APPROVED) {
                 throw ValidationException::withMessages([
@@ -588,6 +599,10 @@ class OrderWorkflowService
             $actor
         ): Model {
             $order = $this->lockOrder($definition, $id);
+            $policy = $this->approvalPolicy->evaluate($actor, $definition, $stepCode);
+            if (! ($policy['allowed'] ?? false) || ! $this->canActOnOrder($actor, $order, $stepCode)) {
+                throw new HttpException(403, 'Matrix approval, PT scope, atau pemisahan tugas Finance tidak terpenuhi.');
+            }
             $existing = OrderDecision::query()
                 ->where('document_type', $definition['kind'])
                 ->where('document_id', $order->id)
@@ -596,7 +611,8 @@ class OrderWorkflowService
                 ->first();
 
             if ($existing) {
-                if ($existing->step_code !== $stepCode || $existing->action !== 'APPROVE') {
+                if ($existing->step_code !== $stepCode || $existing->action !== 'APPROVE'
+                    || (string) $existing->actor_user_id !== (string) $actor->id) {
                     throw new ConflictHttpException('Idempotency key sudah dipakai untuk keputusan Order yang berbeda.');
                 }
                 return $order;
@@ -612,11 +628,6 @@ class OrderWorkflowService
                 throw ValidationException::withMessages([
                     'status' => [$step === 1 ? 'Order tidak berada pada antrean Reviewer Finance.' : 'Order tidak berada pada antrean Approver Finance.'],
                 ]);
-            }
-
-            $policy = $this->approvalPolicy->evaluate($actor, $definition, $stepCode);
-            if (! ($policy['allowed'] ?? false)) {
-                throw new HttpException(403, (string) ($policy['reason'] ?? 'Approval Finance ditolak.'));
             }
 
             $previousStatus = (string) $order->status;
@@ -701,8 +712,18 @@ class OrderWorkflowService
                 ->lockForUpdate()
                 ->first();
 
+            $step = $existing
+                ? ($existing->step_code === 'FINANCE_APPROVAL_2' ? 2 : 1)
+                : ((string) $order->status === self::STATUS_AWAITING_2 ? 2 : 1);
+            $stepCode = 'FINANCE_APPROVAL_' . $step;
+            $policy = $this->approvalPolicy->evaluate($actor, $definition, $stepCode);
+            if (! ($policy['allowed'] ?? false) || ! $this->canActOnOrder($actor, $order, $stepCode)) {
+                throw new HttpException(403, 'Matrix approval, PT scope, atau pemisahan tugas Finance tidak terpenuhi.');
+            }
+
             if ($existing) {
-                if ($existing->action !== 'REJECT') {
+                if ($existing->action !== 'REJECT' || $existing->step_code !== $stepCode
+                    || (string) $existing->actor_user_id !== (string) $actor->id) {
                     throw new ConflictHttpException('Idempotency key sudah dipakai untuk keputusan Order yang berbeda.');
                 }
                 return $order;
@@ -713,13 +734,6 @@ class OrderWorkflowService
                     return $order;
                 }
                 throw ValidationException::withMessages(['status' => ['Hanya Order dalam antrean Finance yang dapat ditolak.']]);
-            }
-
-            $step = (string) $order->status === self::STATUS_AWAITING_2 ? 2 : 1;
-            $stepCode = 'FINANCE_APPROVAL_' . $step;
-            $policy = $this->approvalPolicy->evaluate($actor, $definition, $stepCode);
-            if (! ($policy['allowed'] ?? false)) {
-                throw new HttpException(403, (string) ($policy['reason'] ?? 'Penolakan Finance ditolak.'));
             }
 
             $previousStatus = (string) $order->status;
@@ -794,6 +808,38 @@ class OrderWorkflowService
         return $this->loadOrder($definition, (string) $order->id);
     }
 
+    /**
+     * Shared read-only eligibility for BOTH UI capabilities and the locked
+     * transaction's mutating gate. No authorizing role-name shortcut.
+     */
+    public function canActOnOrder(User $actor, Model $order, string $stepCode): bool
+    {
+        if (! in_array($stepCode, ['FINANCE_APPROVAL_1', 'FINANCE_APPROVAL_2'], true)) {
+            return false;
+        }
+
+        $request = $order->fundRequest;
+        $blockedActors = array_filter([
+            (string) $order->created_by_user_id,
+            (string) $order->submitted_by_user_id,
+            (string) ($request?->created_by_user_id ?? ''),
+            (string) ($request?->submitted_by_user_id ?? ''),
+        ]);
+        if ($stepCode === 'FINANCE_APPROVAL_2') {
+            $blockedActors[] = (string) $order->finance_approved_1_by_user_id;
+        }
+        if (in_array((string) $actor->id, $blockedActors, true)) {
+            return false;
+        }
+
+        return app(ErpFixV1I10MatrixAuthority::class)->hasDocumentScope(
+            $actor,
+            $order->company_code ?: $request?->company_code,
+            $order->outlet_id ?: $request?->outlet_id,
+            $order->order_date?->toDateString(),
+        );
+    }
+
     /** @param array<string, mixed> $capabilities @return array<string, mixed> */
     public function serialize(string $kind, Model $order, User $user, array $capabilities): array
     {
@@ -805,7 +851,7 @@ class OrderWorkflowService
         $canMaintain = (bool) ($capabilities['edit'] ?? false);
         $canSubmit = $canMaintain
             || (bool) ($capabilities['create'] ?? false)
-            || $user->can($definition['permission'] . '.submit');
+            || app(ErpFixV1I10MatrixAuthority::class)->hasMatrixPermission($user, $definition['permission'] . '.submit');
 
         return [
             ...$this->summary($definition, $order, $user, $capabilities),
@@ -829,11 +875,13 @@ class OrderWorkflowService
                         && strtoupper((string) $order->order_type) === FundRequest::TYPE_STOCK),
                 'can_submit' => (string) $order->status === self::STATUS_DRAFT && $canSubmit,
                 'can_approve_finance_1' => (string) $order->status === self::STATUS_AWAITING_1
-                    && (bool) ($policy1['allowed'] ?? false),
+                    && (bool) ($policy1['allowed'] ?? false) && $this->canActOnOrder($user, $order, 'FINANCE_APPROVAL_1'),
                 'can_approve_finance_2' => (string) $order->status === self::STATUS_AWAITING_2
-                    && (bool) ($policy2['allowed'] ?? false),
+                    && (bool) ($policy2['allowed'] ?? false) && $this->canActOnOrder($user, $order, 'FINANCE_APPROVAL_2'),
                 'can_reject' => in_array((string) $order->status, [self::STATUS_AWAITING_1, self::STATUS_AWAITING_2], true)
-                    && (bool) (($order->status === self::STATUS_AWAITING_2 ? $policy2 : $policy1)['allowed'] ?? false),
+                    && (bool) (($order->status === self::STATUS_AWAITING_2 ? $policy2 : $policy1)['allowed'] ?? false)
+                    && $this->canActOnOrder($user, $order, $order->status === self::STATUS_AWAITING_2
+                        ? 'FINANCE_APPROVAL_2' : 'FINANCE_APPROVAL_1'),
             ],
             'approval_requirement' => [
                 // Keep legacy keys for API compatibility while exposing the new business terminology.
@@ -841,7 +889,7 @@ class OrderWorkflowService
                 'approved2' => 'Approver Finance',
                 'reviewer' => 'Reviewer Finance',
                 'approver' => 'Approver Finance',
-                'maker_checker_enforced' => false,
+                'maker_checker_enforced' => true,
             ],
             'timeline' => $this->timelineNodes($definition, $order),
             'decisions' => OrderDecision::query()
@@ -873,7 +921,7 @@ class OrderWorkflowService
         $canMaintain = (bool) ($capabilities['edit'] ?? false);
         $canSubmit = $canMaintain
             || (bool) ($capabilities['create'] ?? false)
-            || $user->can($definition['permission'] . '.submit');
+            || app(ErpFixV1I10MatrixAuthority::class)->hasMatrixPermission($user, $definition['permission'] . '.submit');
         $policy1 = $this->approvalPolicy->evaluate($user, $definition, 'FINANCE_APPROVAL_1');
         $policy2 = $this->approvalPolicy->evaluate($user, $definition, 'FINANCE_APPROVAL_2');
 
@@ -924,11 +972,13 @@ class OrderWorkflowService
                         && strtoupper((string) ($order->order_type ?? '')) === FundRequest::TYPE_STOCK),
                 'can_submit' => (string) $order->status === self::STATUS_DRAFT && $canSubmit,
                 'can_approve_finance_1' => (string) $order->status === self::STATUS_AWAITING_1
-                    && (bool) ($policy1['allowed'] ?? false),
+                    && (bool) ($policy1['allowed'] ?? false) && $this->canActOnOrder($user, $order, 'FINANCE_APPROVAL_1'),
                 'can_approve_finance_2' => (string) $order->status === self::STATUS_AWAITING_2
-                    && (bool) ($policy2['allowed'] ?? false),
+                    && (bool) ($policy2['allowed'] ?? false) && $this->canActOnOrder($user, $order, 'FINANCE_APPROVAL_2'),
                 'can_reject' => in_array((string) $order->status, [self::STATUS_AWAITING_1, self::STATUS_AWAITING_2], true)
-                    && (bool) (($order->status === self::STATUS_AWAITING_2 ? $policy2 : $policy1)['allowed'] ?? false),
+                    && (bool) (($order->status === self::STATUS_AWAITING_2 ? $policy2 : $policy1)['allowed'] ?? false)
+                    && $this->canActOnOrder($user, $order, $order->status === self::STATUS_AWAITING_2
+                        ? 'FINANCE_APPROVAL_2' : 'FINANCE_APPROVAL_1'),
             ],
         ];
     }

@@ -16,7 +16,8 @@ final class FinanceReconciliationSourceService
     ) {
     }
 
-    public function build(string $outletId, string $businessDate): array
+    // ERP-FZ07:SOURCE-DETAIL-OPTIN — only capture full sale evidence at create/refresh.
+    public function build(string $outletId, string $businessDate, bool $includeFz07Sales = false): array
     {
         $outlet = DB::table('outlets')->where('id', $outletId)->first(['id', 'code', 'name', 'timezone']);
         $timezone = TransactionDate::normalizeTimezone((string) ($outlet->timezone ?? ''), TransactionDate::appTimezone());
@@ -192,7 +193,7 @@ final class FinanceReconciliationSourceService
             ],
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
 
-        return [
+        $result = [
             'business_date' => $businessDate,
             'outlet_id' => $outletId,
             'outlet_code' => (string) ($outlet->code ?? ''),
@@ -209,6 +210,8 @@ final class FinanceReconciliationSourceService
             'payment_methods' => $paymentRows,
             'scopes' => array_values($scopes),
         ];
+        if ($includeFz07Sales) $result['fz07_sales'] = $sales->all();
+        return $result;
     }
 
     private function emptyScope(string $marking): array

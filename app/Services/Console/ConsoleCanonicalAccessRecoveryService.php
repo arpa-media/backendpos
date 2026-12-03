@@ -6,7 +6,6 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Spatie\Permission\Models\Permission;
-use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
 
 class ConsoleCanonicalAccessRecoveryService
@@ -59,17 +58,17 @@ class ConsoleCanonicalAccessRecoveryService
     public function ensureReady(): array
     {
         if (! Schema::hasTable('access_portals') || ! Schema::hasTable('access_menus')) {
-            return $this->repair();
+            return $this->repairRequired('catalog_tables_missing');
         }
 
         $portal = DB::table('access_portals')->where('code', self::PORTAL_CODE)->first();
         if (! $portal || ! (bool) ($portal->is_active ?? false)) {
-            return $this->repair();
+            return $this->repairRequired('console_portal_missing');
         }
 
         $maxSort = (int) (DB::table('access_portals')->max('sort_order') ?? 0);
         if ((int) ($portal->sort_order ?? 0) !== $maxSort) {
-            return $this->repair();
+            return $this->repairRequired('console_sort_order');
         }
 
         $menuCount = DB::table('access_menus')
@@ -78,13 +77,13 @@ class ConsoleCanonicalAccessRecoveryService
             ->where('is_active', true)
             ->count();
         if ($menuCount !== count(self::MENUS)) {
-            return $this->repair();
+            return $this->repairRequired('console_catalog_incomplete');
         }
 
         if (! Schema::hasTable('access_roles')
             || ! Schema::hasTable('access_role_portal_permissions')
             || ! Schema::hasTable('access_role_menu_permissions')) {
-            return $this->repair();
+            return $this->repairRequired('matrix_tables_missing');
         }
 
         $adminRoles = DB::table('access_roles')
@@ -95,7 +94,7 @@ class ConsoleCanonicalAccessRecoveryService
             ->pluck('id');
 
         if ($adminRoles->isEmpty()) {
-            return $this->repair();
+            return $this->repairRequired('admin_role_not_configured');
         }
 
         foreach ($adminRoles as $roleId) {
@@ -106,7 +105,7 @@ class ConsoleCanonicalAccessRecoveryService
                 ->where('can_view', true)
                 ->exists();
             if (! $basePortal) {
-                return $this->repair();
+                return $this->repairRequired('admin_base_portal_denied');
             }
 
             $menuIds = DB::table('access_menus')
@@ -120,7 +119,7 @@ class ConsoleCanonicalAccessRecoveryService
                 ->where('can_view', true)
                 ->count();
             if ($baseMenuCount !== $menuIds->count()) {
-                return $this->repair();
+                return $this->repairRequired('admin_base_menu_denied');
             }
 
             if (Schema::hasTable('access_levels')) {
@@ -132,7 +131,7 @@ class ConsoleCanonicalAccessRecoveryService
                         ->where('can_view', true)
                         ->exists();
                     if (! $exactPortal) {
-                        return $this->repair();
+                        return $this->repairRequired('admin_level_portal_denied');
                     }
                 }
             }
@@ -143,6 +142,13 @@ class ConsoleCanonicalAccessRecoveryService
             'portal_sort_order' => (int) $portal->sort_order,
             'status' => 'ready',
         ];
+    }
+
+    /** ERP-FIX-V1-I02: readiness inspection cannot repair policy in a read path. */
+    private function repairRequired(string $reason): array
+    {
+        return ['portal_id' => null, 'portal_sort_order' => null,
+            'status' => 'repair_required', 'reason' => $reason];
     }
 
     public function repair(): array
@@ -210,7 +216,8 @@ class ConsoleCanonicalAccessRecoveryService
         }
 
         $this->ensureAccessMatrixRows($portalId, $result['menu_ids'], $now, $result);
-        $this->ensureAdminSpatiePermissions();
+        // ERP-FIX-V1-I02: Console recovery may build catalog/Matrix rows only
+        // when explicitly requested. It must never grant Spatie role rights.
 
         app(PermissionRegistrar::class)->forgetCachedPermissions();
 
@@ -449,29 +456,4 @@ class ConsoleCanonicalAccessRecoveryService
         app(PermissionRegistrar::class)->forgetCachedPermissions();
     }
 
-    private function ensureAdminSpatiePermissions(): void
-    {
-        if (! Schema::hasTable('roles') || ! Schema::hasTable('permissions')) {
-            return;
-        }
-
-        $permissions = collect(self::MENUS)
-            ->flatMap(fn (array $menu) => [
-                $menu['permission_view'] ?? null,
-                $menu['permission_create'] ?? null,
-                $menu['permission_update'] ?? null,
-                $menu['permission_delete'] ?? null,
-            ])
-            ->filter()
-            ->values()
-            ->all();
-
-        Role::query()
-            ->where('guard_name', 'web')
-            ->where(function ($query): void {
-                $query->whereRaw("LOWER(name) IN ('admin','administrator','superadmin','super-admin')");
-            })
-            ->get()
-            ->each(fn (Role $role) => $role->givePermissionTo($permissions));
-    }
 }

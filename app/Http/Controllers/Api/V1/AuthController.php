@@ -7,6 +7,7 @@ use App\Http\Requests\Api\V1\Auth\LoginRequest;
 use App\Http\Resources\Api\V1\Auth\MeResource;
 use App\Http\Resources\Api\V1\Common\ApiResponse;
 use App\Models\User;
+use App\Services\Backoffice\V19PortalPtSnapshotService;
 use App\Services\PosDeviceTokenService;
 use App\Services\PosProvisionService;
 use App\Services\ReportPortalAccessService;
@@ -26,6 +27,7 @@ class AuthController extends Controller
         private readonly ReportPortalAccessService $reportPortalAccess,
         private readonly PosProvisionService $posProvision,
         private readonly PosDeviceTokenService $deviceTokens,
+        private readonly V19PortalPtSnapshotService $ptSnapshot,
     ) {
     }
 
@@ -67,7 +69,8 @@ class AuthController extends Controller
         }
 
         $strictHr = (bool) config('pos_sync.auth.require_hr_assignment', false);
-        if ($strictHr && ($ctx['auth_source'] ?? 'none') !== 'hr') {
+        // ERP-V7-I10: reporting-only sessions have their own outlet whitelist.
+        if ($strictHr && !in_array(($ctx['auth_source'] ?? 'none'), ['hr', 'report-only'], true)) {
             return ApiResponse::error('Legacy auth fallback is disabled. User must have HR assignment context.', 'HR_ASSIGNMENT_REQUIRED', 403);
         }
 
@@ -91,17 +94,22 @@ class AuthController extends Controller
             }
         }
 
-        $this->userManagement->ensureMasters();
-        $this->userManagement->syncUserPermissions($user);
-
-        $user = $user->fresh()->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']);
-        $fullSnapshot = $this->userManagement->currentSessionSnapshot($user);
+        // ERP-PERMISSION-V1-I03: Backoffice authentication must not rewrite
+        // Spatie pivots, Access Matrix rows, or catalogs. Explicit, authorized
+        // User Management mutations remain responsible for reconciliation.
+        // Retain the existing POS login provisioning path for APK compatibility.
+        if ($loginAs === 'POS') {
+            $this->userManagement->ensureMastersReady();
+            $sync = $this->userManagement->syncUserPermissions($user);
+            $user = $user->fresh()->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']);
+            $fullSnapshot = $this->userManagement->currentSessionSnapshot($user, $sync['access']);
+        } else {
+            $user = $user->fresh()->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']);
+            $fullSnapshot = $this->userManagement->currentSessionSnapshot($user);
+        }
         $snapshot = $loginAs === 'POS' ? $this->userManagement->currentPosSessionSnapshot($user) : $fullSnapshot;
         $abilities = $fullSnapshot['permissions'] ?? [];
-
-        if ($user->hasRole('admin') && empty($abilities)) {
-            $abilities = ['*'];
-        }
+        // Never elevate an empty permission snapshot to a wildcard token.
 
         $token = $this->issueToken($request, $user, $loginAs, $validated, $abilities);
         $deviceSync = $loginAs === 'POS'
@@ -126,6 +134,9 @@ class AuthController extends Controller
             'can_edit_user_management' => (bool) ($snapshot['can_edit_user_management'] ?? false),
             'report_access' => $snapshot['report_access'] ?? $this->reportPortalAccess->snapshot($user),
             'permissions' => $snapshot['permissions'] ?? [],
+            'portal_pt_snapshot' => $loginAs === 'POS'
+                ? null
+                : $this->ptSnapshot->forUser($user, $snapshot['access'] ?? []),
         ], 'Login success');
     }
 
@@ -244,11 +255,9 @@ class AuthController extends Controller
     {
         $user = $request->user()->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']);
 
-        // PATCH-ACCESS-MATRIX-02:
-        // /auth/me juga harus mengikuti Access Matrix terbaru, bukan snapshot
-        // permission lama. Ini penting setelah matrix role+level diubah saat user
-        // masih punya token lama/localStorage lama.
-        $this->userManagement->syncUserPermissions($user);
+        // ERP-PERMISSION-V1-I03: GET /auth/me only hydrates this authenticated
+        // user's session. It must never repair catalogs, create assignments,
+        // or sync Spatie pivots (for Executive or any other access role).
         $user = $user->fresh()->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']);
 
         $tokenName = strtolower((string) optional($user->currentAccessToken())->name);
@@ -268,6 +277,9 @@ class AuthController extends Controller
             'access' => $snapshot['access'] ?? ['portals' => [], 'menus' => []],
             'visible_backoffice_portals' => $snapshot['visible_backoffice_portals'] ?? [],
             'can_edit_user_management' => (bool) ($snapshot['can_edit_user_management'] ?? false),
+            'portal_pt_snapshot' => $isPosSession
+                ? null
+                : $this->ptSnapshot->forUser($user, $snapshot['access'] ?? []),
         ], 'OK');
     }
 

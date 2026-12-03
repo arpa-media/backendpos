@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use App\Support\CanonicalPaymentC02;
+
 use App\Http\Resources\Api\V1\Sales\SaleDetailResource;
 use App\Services\CashierAlignedSaleScopeService;
 use App\Models\Sale;
@@ -455,7 +457,7 @@ class OwnerOverviewService
             ->selectRaw('COALESCE(SUM(COALESCE(s.grand_total, 0)), 0) as gross_sales')
             ->selectRaw('COALESCE(SUM(CASE WHEN COALESCE(CAST(s.marking AS SIGNED), 0) = 1 THEN COALESCE(s.grand_total, 0) ELSE 0 END), 0) as marking_gross_sales')
             ->selectRaw('COALESCE(SUM(COALESCE(s.tax_total, 0)), 0) as tax_total')
-            ->selectRaw("COALESCE(SUM(CASE WHEN COALESCE(payments.has_payment_rows, 0) > 0 THEN COALESCE(payments.cash_amount, 0) WHEN LOWER(TRIM(COALESCE(s.payment_method_name, ''))) IN ('cash', 'tunai') OR LOWER(TRIM(COALESCE(s.payment_method_type, ''))) IN ('cash', 'tunai') THEN COALESCE(s.grand_total, 0) ELSE 0 END), 0) as cash_sales")
+            ->selectRaw("COALESCE(SUM(CASE WHEN COALESCE(payments.has_payment_rows, 0) > 0 THEN COALESCE(payments.cash_amount, 0) WHEN ".CanonicalPaymentC02::fallbackTypeSql()." = 'CASH' THEN COALESCE(s.grand_total, 0) ELSE 0 END), 0) as cash_sales")
             ->groupBy('s.outlet_id');
     }
 
@@ -606,8 +608,8 @@ class OwnerOverviewService
             ->whereIn('sp.sale_id', $saleIds)
             ->selectRaw('sp.sale_id')
             ->selectRaw("GROUP_CONCAT(DISTINCT NULLIF(TRIM(pm.name), '') ORDER BY pm.name SEPARATOR ', ') as payment_method_names")
-            ->selectRaw("GROUP_CONCAT(CONCAT(COALESCE(NULLIF(TRIM(pm.name), ''), NULLIF(TRIM(s.payment_method_name), ''), 'Payment'), CASE WHEN COALESCE(sp.amount, 0) > 0 THEN CONCAT(' (', sp.amount, ')') ELSE '' END) ORDER BY sp.created_at, sp.id SEPARATOR ', ') as payment_method_display")
-            ->selectRaw("COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(pm.name, ''))) IN ('cash', 'tunai') AND COALESCE(sp.amount, 0) > 0 THEN GREATEST(COALESCE(sp.amount, 0) - COALESCE(s.change_total, 0), 0) ELSE CASE WHEN LOWER(TRIM(COALESCE(pm.name, ''))) IN ('cash', 'tunai') THEN COALESCE(sp.amount, 0) ELSE 0 END END), 0) as cash_amount")
+            ->selectRaw("GROUP_CONCAT(CONCAT(COALESCE(NULLIF(TRIM(pm.name), ''), NULLIF(TRIM(s.payment_method_name), ''), 'Payment'), CASE WHEN ".CanonicalPaymentC02::amountSql('s')." > 0 THEN CONCAT(' (', ".CanonicalPaymentC02::amountSql('s').", ')') ELSE '' END) ORDER BY sp.created_at, sp.id SEPARATOR ', ') as payment_method_display")
+            ->selectRaw('COALESCE(SUM('.CanonicalPaymentC02::cashAmountSql().'), 0) as cash_amount')
             ->selectRaw('COUNT(*) as has_payment_rows')
             ->groupBy('sp.sale_id');
     }
@@ -858,8 +860,8 @@ class OwnerOverviewService
             ->where('s.status', '=', 'PAID')
             ->when(! empty($outletIds), fn ($query) => $query->whereIn('s.outlet_id', $outletIds))
             ->selectRaw("COALESCE(NULLIF(TRIM(pm.name), ''), NULLIF(TRIM(s.payment_method_name), ''), '-') as payment_method_name")
-            ->selectRaw("COALESCE(NULLIF(TRIM(s.payment_method_type), ''), '') as payment_method_type")
-            ->selectRaw("CASE WHEN LOWER(TRIM(COALESCE(pm.name, ''))) IN ('cash', 'tunai') AND COALESCE(sp.amount, 0) > 0 THEN GREATEST(COALESCE(sp.amount, 0) - COALESCE(s.change_total, 0), 0) ELSE COALESCE(sp.amount, 0) END as gross_sales");
+            ->selectRaw(CanonicalPaymentC02::rowTypeSql().' as payment_method_type')
+            ->selectRaw(CanonicalPaymentC02::amountSql().' as gross_sales');
 
         $paymentRows = DB::query()
             ->fromSub($normalizedPaymentRows, 'payment_rows')
@@ -881,7 +883,7 @@ class OwnerOverviewService
                     ->whereColumn('sp_check.sale_id', 's.id');
             })
             ->selectRaw("COALESCE(NULLIF(TRIM(s.payment_method_name), ''), '-') as payment_method_name")
-            ->selectRaw("COALESCE(NULLIF(TRIM(s.payment_method_type), ''), '') as payment_method_type")
+            ->selectRaw(CanonicalPaymentC02::fallbackTypeSql().' as payment_method_type')
             ->selectRaw('COALESCE(s.grand_total, 0) as gross_sales');
 
         $fallbackRows = DB::query()
@@ -919,8 +921,8 @@ class OwnerOverviewService
             ->leftJoin('payment_methods as pm', 'pm.id', '=', 'sp.payment_method_id')
             ->selectRaw('sp.sale_id')
             ->selectRaw("GROUP_CONCAT(DISTINCT NULLIF(TRIM(pm.name), '') ORDER BY pm.name SEPARATOR ', ') as payment_method_names")
-            ->selectRaw("GROUP_CONCAT(CONCAT(COALESCE(NULLIF(TRIM(pm.name), ''), NULLIF(TRIM(s.payment_method_name), ''), 'Payment'), CASE WHEN COALESCE(sp.amount, 0) > 0 THEN CONCAT(' (', sp.amount, ')') ELSE '' END) ORDER BY sp.created_at, sp.id SEPARATOR ', ') as payment_method_display")
-            ->selectRaw("COALESCE(SUM(CASE WHEN LOWER(TRIM(COALESCE(pm.name, ''))) IN ('cash', 'tunai') AND COALESCE(sp.amount, 0) > 0 THEN GREATEST(COALESCE(sp.amount, 0) - COALESCE(s.change_total, 0), 0) ELSE CASE WHEN LOWER(TRIM(COALESCE(pm.name, ''))) IN ('cash', 'tunai') THEN COALESCE(sp.amount, 0) ELSE 0 END END), 0) as cash_amount")
+            ->selectRaw("GROUP_CONCAT(CONCAT(COALESCE(NULLIF(TRIM(pm.name), ''), NULLIF(TRIM(s.payment_method_name), ''), 'Payment'), CASE WHEN ".CanonicalPaymentC02::amountSql('s')." > 0 THEN CONCAT(' (', ".CanonicalPaymentC02::amountSql('s').", ')') ELSE '' END) ORDER BY sp.created_at, sp.id SEPARATOR ', ') as payment_method_display")
+            ->selectRaw('COALESCE(SUM('.CanonicalPaymentC02::cashAmountSql().'), 0) as cash_amount')
             ->selectRaw('COUNT(*) as has_payment_rows')
             ->groupBy('sp.sale_id');
     }

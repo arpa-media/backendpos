@@ -27,7 +27,8 @@ class WarehouseV13I18CheckCommand extends Command
             ->leftJoin('wh_stock_ins as si', 'si.id', '=', 'state.stock_in_id')
             ->leftJoin('wh_stock_in_documents as doc', 'doc.stock_in_id', '=', 'si.id')
             ->select('po.po_number', 'po.status as po_status', 'state.status as i18_status',
-                'si.status as si_status', 'si.ledger_posting_id', 'doc.id as document_id', 'state.purchase_order_id', 'state.stock_in_id');
+                // V5-I11-CHECK-CYCLE-COLUMN: current generation belongs to state.
+                'si.status as si_status', 'si.ledger_posting_id', 'doc.id as document_id', 'state.purchase_order_id', 'state.stock_in_id', 'state.check_cycle');
         if ($this->option('po')) $query->where('state.purchase_order_id', $this->option('po'));
         $rows = $query->orderBy('state.created_at')->limit(min(1000, max(1, (int) $this->option('max'))))->get();
         $issues = 0; $output = [];
@@ -37,23 +38,28 @@ class WarehouseV13I18CheckCommand extends Command
                 ($row->po_status !== 'completed' || !$row->ledger_posting_id || !$row->document_id)) {
                 $problem = 'CLOSED without completed PO / ledger / BA';
             }
-            if (in_array($row->i18_status, ['PARTIAL', 'READY'], true) &&
+            // V5-I11-CHECK-REVIEW: shortage is a valid not-yet-posted inspection state.
+            if (in_array($row->i18_status, ['PARTIAL', 'READY', 'REVIEW'], true) &&
                 ($row->po_status !== 'stock_in_prepare' || $row->ledger_posting_id || $row->document_id)) {
                 $problem = 'Staged receipt has premature ledger/BA or unexpected PO status';
             }
-            if (!in_array($row->i18_status, ['PARTIAL', 'READY', 'CLOSED'], true)) {
+            // V5-I11-CHECK-STATUS: READY/REVIEW and restarted PARTIAL are valid.
+            if (!in_array($row->i18_status, ['PARTIAL', 'READY', 'REVIEW', 'CLOSED'], true)) {
                 $problem = 'Unexpected state';
             }
             $expected = DB::table('wh_stock_in_items')->where('stock_in_id', $row->stock_in_id)->get(['id', 'expected_qty_base']);
             $sums = DB::table('wh_v13_i18_stock_in_receipt_items as l')
                 ->join('wh_v13_i18_stock_in_receipts as r', 'r.id', '=', 'l.receipt_id')
+                // V5-I11-CHECK-RECEIPTS: exclude archived receipt cycles.
                 ->where('r.purchase_order_id', $row->purchase_order_id)
+                ->where('r.check_cycle', (int) ($row->check_cycle ?? 1))
                 ->groupBy('l.stock_in_item_id')
                 ->select('l.stock_in_item_id')->selectRaw('SUM(l.quantity_base) as quantity')->pluck('quantity', 'stock_in_item_id');
             foreach ($expected as $item) {
                 $received = (int) round(((float) ($sums[$item->id] ?? 0)) * 10000);
                 $target = (int) round(((float) $item->expected_qty_base) * 10000);
-                if ($received > $target || ($row->i18_status !== 'PARTIAL' && $received !== $target)) {
+                // V5-I11-CHECK-EXPECTED: REVIEW deliberately allows supplier shortage.
+                if ($received > $target || (in_array($row->i18_status, ['READY', 'CLOSED'], true) && $received !== $target)) {
                     $problem = 'Receipt quantity mismatch vs expected';
                     break;
                 }

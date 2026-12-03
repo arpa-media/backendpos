@@ -77,8 +77,8 @@ class StoreFundRequestRequest extends FormRequest
             'items.*.item_name' => ['required', 'string', 'max:255'],
             'items.*.uom_text' => ['nullable', 'string', 'max:50'],
             'items.*.qty' => ['required', 'numeric', 'gt:0', 'max:99999999999999'],
-            'items.*.estimated_unit_price' => ['required', 'numeric', 'min:0', 'max:9999999999999999'],
-            'items.*.tax_mode' => ['required', Rule::in(['TAX', 'NO_TAX'])],
+            'items.*.estimated_unit_price' => ['nullable', 'numeric', 'min:0', 'max:9999999999999999'], // V18-I05-REQUEST-WITHOUT-PRICE: legacy clients may still send it; service discards it for manual requests.
+            'items.*.tax_mode' => ['nullable', Rule::in(['TAX', 'NO_TAX'])],
             'items.*.tax_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
             'items.*.notes' => ['nullable', 'string', 'max:2000'],
             'items.*.source_line_key' => ['nullable', 'string', 'max:191', 'distinct'],

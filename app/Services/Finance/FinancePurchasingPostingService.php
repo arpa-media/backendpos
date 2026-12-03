@@ -242,6 +242,8 @@ final class FinancePurchasingPostingService
 
     public function autoPostStockReceipt(string $goodsReceiptId,?string $userId): array
     {
+        // ERP V11 I15: never auto-post legacy for a GR already reserved in I15.
+        app(\App\Services\ErpV11\I15StockRequestIntercompanyService::class)->assertNoLegacyAutoStockReceipt($goodsReceiptId);
         if(!Schema::hasTable('finance_purchasing_auto_events'))return ['status'=>'UNAVAILABLE'];
         $g=DB::table('wh_v3_goods_receipts as g')->join('wh_v3_delivery_orders as d','d.id','=','g.delivery_order_id')->leftJoin('wh_v3_outgoing_invoices as w','w.id','=','g.outgoing_invoice_id')->where('g.id',$goodsReceiptId)->first(['g.id','g.goods_receipt_number','g.status','g.destination_type','g.destination_id','g.receipt_date','g.completed_at','g.outgoing_invoice_id','d.source_type','d.source_id','w.grand_total','w.invoice_number']);
         if(!$g||$g->status!=='completed'||$g->source_type!=='stock_request'||$g->destination_type!=='outlet')return ['status'=>'IGNORED'];

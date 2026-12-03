@@ -35,21 +35,42 @@ class HrAttendanceApprovalController extends Controller
     public function absenceOverrideSpv(Request $request, string $attendanceId) { return $this->decision($request, $attendanceId, HrAttendanceApprovalService::TYPE_ABSENCE, 'override_spv'); }
     public function dutyOverrideSpv(Request $request, string $attendanceId) { return $this->decision($request, $attendanceId, HrAttendanceApprovalService::TYPE_DUTY, 'override_spv'); }
 
-    private function options(Request $request, string $type)
+    // S05: the SPV gateway supplies one SERVER-authorized assigned outlet.
+    // Reuse the HR queue and decision workflow without inheriting HRD/manual rights.
+    public function spvAbsenceOptions(Request $request, array $outletIds, bool $canApprove)
     {
+        return $this->options($request, HrAttendanceApprovalService::TYPE_ABSENCE, $outletIds, $canApprove);
+    }
+
+    public function spvAbsenceIndex(Request $request, array $outletIds, bool $canApprove)
+    {
+        return $this->indexByType($request, HrAttendanceApprovalService::TYPE_ABSENCE, $outletIds, $canApprove);
+    }
+
+    public function spvAbsenceDecision(Request $request, string $attendanceId, array $outletIds)
+    {
+        return $this->decision($request, $attendanceId, HrAttendanceApprovalService::TYPE_ABSENCE, 'spv', $outletIds);
+    }
+
+    private function options(Request $request, string $type, ?array $spvOutletIds = null, bool $spvCanApprove = false)
+    {
+        $outlets = $this->scope->options($request);
+        if ($spvOutletIds !== null) {
+            $outlets = array_values(array_filter($outlets, fn ($outlet) => in_array($outlet['id'], $spvOutletIds, true)));
+        }
         return ApiResponse::ok([
-            'outlets' => $this->scope->options($request),
-            'capabilities' => $this->approvalService->capabilities($request, $type),
+            'outlets' => $outlets,
+            'capabilities' => $this->capabilities($request, $type, $spvOutletIds, $spvCanApprove),
             'final_statuses' => ['pending', 'approved', 'rejected'],
             'stages' => ['all', 'spv', 'hrd', 'completed'],
             'per_page_options' => [10, 25, 50, 100],
         ], 'OK');
     }
 
-    private function indexByType(Request $request, string $type)
+    private function indexByType(Request $request, string $type, ?array $spvOutletIds = null, bool $spvCanApprove = false)
     {
         if (! Schema::hasTable('HR_attendance_approvals')) {
-            return ApiResponse::ok($this->emptyResult($request, $type), 'Tabel approval Iterasi 04 belum tersedia.');
+            return ApiResponse::ok($this->emptyResult($request, $type, $spvOutletIds, $spvCanApprove), 'Tabel approval belum tersedia.');
         }
         $this->approvalService->syncMissing();
 
@@ -79,6 +100,10 @@ class HrAttendanceApprovalController extends Controller
 
         $query = $this->approvalQuery()->where('ap.approval_type', $type);
         $this->scope->applyAttendanceScope($query, $request, $data['outlet_id'] ?? null);
+        if ($spvOutletIds !== null) {
+            // Independent server-side SPV scope, including forged outlet_id requests.
+            $query->whereIn(DB::raw('COALESCE(a.assignment_outlet_id, a.checkin_outlet_id)'), $spvOutletIds);
+        }
         $query->whereBetween('a.business_date', [$from, $to])->where('a.record_status', '!=', 'cancelled');
 
         if (! empty($data['search'])) {
@@ -123,12 +148,12 @@ class HrAttendanceApprovalController extends Controller
                 'total' => $paginator->total(), 'last_page' => $paginator->lastPage(),
                 'from' => $paginator->firstItem(), 'to' => $paginator->lastItem(),
             ],
-            'capabilities' => $this->approvalService->capabilities($request, $type),
+            'capabilities' => $this->capabilities($request, $type, $spvOutletIds, $spvCanApprove),
             'filters' => array_merge($data, ['from' => $from, 'to' => $to]),
         ], 'OK');
     }
 
-    private function decision(Request $request, string $attendanceId, string $type, string $stage)
+    private function decision(Request $request, string $attendanceId, string $type, string $stage, ?array $spvOutletIds = null)
     {
         $validator = Validator::make($request->all(), [
             'status' => ['required', Rule::in(['approved', 'rejected'])],
@@ -141,7 +166,8 @@ class HrAttendanceApprovalController extends Controller
         $scopeRow = DB::table('HR_attendances as a')
             ->where('a.id', $attendanceId)
             ->first(['a.id', DB::raw('COALESCE(a.assignment_outlet_id, a.checkin_outlet_id) as scope_outlet_id')]);
-        if (! $scopeRow || ! $scopeRow->scope_outlet_id || ! $this->scope->isOutletAllowed($request, (string) $scopeRow->scope_outlet_id)) {
+        if (! $scopeRow || ! $scopeRow->scope_outlet_id || ! $this->scope->isOutletAllowed($request, (string) $scopeRow->scope_outlet_id)
+            || ($spvOutletIds !== null && ! in_array((string) $scopeRow->scope_outlet_id, $spvOutletIds, true))) {
             return ApiResponse::error('Attendance berada di luar scope outlet user.', 'HR_ATTENDANCE_APPROVAL_OUTLET_FORBIDDEN', 403);
         }
 
@@ -192,12 +218,20 @@ class HrAttendanceApprovalController extends Controller
             ]);
     }
 
-    private function emptyResult(Request $request, string $type): array
+    private function capabilities(Request $request, string $type, ?array $spvOutletIds, bool $spvCanApprove): array
+    {
+        if ($spvOutletIds !== null) {
+            return ['can_view' => true, 'can_spv' => $spvCanApprove, 'can_hrd' => false, 'can_override_spv' => false];
+        }
+        return $this->approvalService->capabilities($request, $type);
+    }
+
+    private function emptyResult(Request $request, string $type, ?array $spvOutletIds = null, bool $spvCanApprove = false): array
     {
         return [
             'items' => [],
             'pagination' => ['page' => 1, 'per_page' => 25, 'total' => 0, 'last_page' => 1, 'from' => null, 'to' => null],
-            'capabilities' => $this->approvalService->capabilities($request, $type),
+            'capabilities' => $this->capabilities($request, $type, $spvOutletIds, $spvCanApprove),
         ];
     }
 }

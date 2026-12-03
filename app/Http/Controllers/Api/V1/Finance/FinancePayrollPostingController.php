@@ -27,7 +27,16 @@ final class FinancePayrollPostingController extends Controller
     public function store(Request $request){return $this->persist($request);}
     public function update(Request $request,string $id){return $this->persist($request,$id);}
     public function submit(Request $request,string $id){return $this->action(function()use($request,$id):void{$this->assertRecordScope($request,$id);$this->service->submit($id,$request->user()?->id);},'Pengajuan berhasil disubmit.');}
-    public function approve(Request $request,string $id){return $this->action(function()use($request,$id):void{DB::transaction(function()use($request,$id):void{$this->assertRecordScope($request,$id);$row=$this->service->show($id);if(!empty($row['hr_cutoff_id']))$this->hrWorkflow->markFinanceProcessing($id,$request->user()?->id);$this->service->approve($id,$request->user()?->id);if(!empty($row['hr_cutoff_id']))$this->hrWorkflow->markFinanceApproved($id,$request->user()?->id);if(!empty($row['hr_bonus_projection_id']))$this->bonusWorkflow->finalizeFromFinance($id,$request->user());});},'Pengajuan Payroll/Bonus berhasil di-approve.');}
+    public function approve(Request $request,string $id){return $this->action(function()use($request,$id):void{DB::transaction(function()use($request,$id):void{
+        // ERP-FZ11:APPROVE-AND-DRAFT — HR/Finance approval + V11 DRAFT is one atomic transaction.
+        $this->assertRecordScope($request,$id);
+        $row=$this->service->show($id);
+        if(!empty($row['hr_cutoff_id']))$this->hrWorkflow->markFinanceProcessing($id,$request->user()?->id);
+        $this->service->approve($id,$request->user()?->id);
+        if(!empty($row['hr_cutoff_id']))$this->hrWorkflow->markFinanceApproved($id,$request->user()?->id);
+        if(!empty($row['hr_bonus_projection_id']))$this->bonusWorkflow->finalizeFromFinance($id,$request->user());
+        app(\App\Services\Finance\Fz11PayrollApprovalDraftService::class)->stageForApprovedHr($id,$request->user()?->id);
+    });},'Approval Payroll/Bonus selesai; sumber HR menghasilkan GP DRAFT accrual (bukan POST GL).');}
     public function postAccrual(Request $request,string $id){try{$this->assertRecordScope($request,$id);return ApiResponse::ok($this->service->postAccrual($id,$request->user()?->id),'Accrual Payroll/Bonus berhasil diposting.');}catch(InvalidArgumentException $e){return ApiResponse::error($e->getMessage(),'PAYROLL_ACCRUAL_FAILED',422);}}
     public function pay(Request $request,string $id){$data=$request->validate(['payment_date'=>['required','date_format:Y-m-d'],'amount'=>['required','numeric','min:0.01'],'payment_account_id'=>['required','string','size:26','exists:finance_chart_of_accounts,id'],'payer_name'=>['nullable','string','max:160'],'reference_no'=>['nullable','string','max:120'],'notes'=>['nullable','string','max:2000'],'idempotency_key'=>['nullable','string','max:191']]);try{$this->assertRecordScope($request,$id);return ApiResponse::ok($this->service->pay($id,$data,$request->user()?->id),'Pembayaran Payroll/Bonus berhasil diposting.');}catch(InvalidArgumentException $e){return ApiResponse::error($e->getMessage(),'PAYROLL_PAYMENT_FAILED',422);}}
 

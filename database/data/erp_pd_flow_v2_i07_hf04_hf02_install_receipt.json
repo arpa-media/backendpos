@@ -1,0 +1,9 @@
+{
+  "contract": "ERP-PD-FLOW-V2-I07-HF04-HF02",
+  "status": "APPLIED",
+  "created": [
+    "backend/database/data/erp_pd_flow_v2_i07_hf04_hf02_coa_resolutions.json"
+  ],
+  "source_sha256": "cac6bc783fa44fb617f3467e4414e0ea917a9f84f009b96bc63eea758419cdeb",
+  "resolution_sha256": "5d9010f659521608a38df544d64783a3a2c982edfef39001f942a77f6fa4588f"
+}

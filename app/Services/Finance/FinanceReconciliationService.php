@@ -27,13 +27,24 @@ final class FinanceReconciliationService
         if ($existing && (string) $existing->status !== 'CANCELLED') {
             return (string) $existing->id;
         }
+        // ERP-FZ07:CANCELLED-HISTORY-GUARD — never replace historical sales evidence.
+        if ($existing && (DB::table('finance_reconciliation_postings')->where('reconciliation_id',$existing->id)->exists()
+            || (Schema::hasTable('finance_settlement_sources')
+                && DB::table('finance_settlement_sources')->where('reconciliation_id',$existing->id)->exists()))) {
+            throw new InvalidArgumentException('Reconciliation CANCELLED memiliki histori posting/settlement. Audit atau reversal sebelum menggunakan kembali sumber.');
+        }
 
-        $source = $this->sourceService->build($outletId, $businessDate);
+        // ERP-FZ07:CAPTURE-CREATE — full sale evidence stays outside the historical source JSON.
+        $source = $this->sourceService->build($outletId, $businessDate, true);
+        $fz07Sales = $source['fz07_sales'] ?? [];
+        unset($source['fz07_sales']);
+        $source['fz07_detail_captured'] = true;
+        $source['fz07_detail_count'] = count($fz07Sales);
         if (! $source['company_code']) {
             throw new InvalidArgumentException('Outlet belum dipetakan ke PT BKJB/MDMF pada Chart of Account → Mapping PT Outlet.');
         }
 
-        return DB::transaction(function () use ($source, $userId, $existing): string {
+        return DB::transaction(function () use ($source, $fz07Sales, $userId, $existing): string {
             $id = $existing ? (string) $existing->id : (string) Str::ulid();
             $now = now();
             if ($existing) {
@@ -48,6 +59,8 @@ final class FinanceReconciliationService
                     'note'=>null,'posted_at'=>null,'posted_by_user_id'=>null,'updated_by_user_id'=>$userId,'updated_at'=>$now,
                 ]);
                 $this->replaceSourceRows($id,$source,[],$userId);
+                app(\App\Services\Finance\Fz07SalesEvidenceService::class)->replaceInsideTransaction(
+                    $id, (string)$source['source_fingerprint'], $fz07Sales);
                 $this->recalculate($id,$userId);
                 return $id;
             }
@@ -85,6 +98,8 @@ final class FinanceReconciliationService
                 'updated_at' => $now,
             ]);
             $this->replaceSourceRows($id, $source, [], $userId);
+            app(\App\Services\Finance\Fz07SalesEvidenceService::class)->replaceInsideTransaction(
+                $id, (string)$source['source_fingerprint'], $fz07Sales);
             $this->recalculate($id, $userId);
             return $id;
         });
@@ -96,15 +111,21 @@ final class FinanceReconciliationService
         if (! $entry) throw new InvalidArgumentException('Reconciliation tidak ditemukan.');
         if ($entry->status !== 'DRAFT') throw new InvalidArgumentException('Source hanya dapat direfresh saat status DRAFT. Reopen dahulu bila sudah POSTED.');
 
+        app(\App\Services\ErpV11\I11SalesReconciliationService::class)->assertMutable($id);
         $existingOverrides = DB::table('finance_reconciliation_payments')
             ->where('reconciliation_id', $id)
             ->get()
             ->keyBy(fn ($row) => mb_strtolower((string) $row->payment_method_name))
             ->map(fn ($row) => $row->actual_override_amount === null ? null : (float) $row->actual_override_amount)
             ->all();
-        $source = $this->sourceService->build((string) $entry->outlet_id, (string) $entry->business_date);
+        // ERP-FZ07:CAPTURE-REFRESH — preserve exact sale provenance for reconciliation.
+        $source = $this->sourceService->build((string) $entry->outlet_id, (string) $entry->business_date, true);
+        $fz07Sales = $source['fz07_sales'] ?? [];
+        unset($source['fz07_sales']);
+        $source['fz07_detail_captured'] = true;
+        $source['fz07_detail_count'] = count($fz07Sales);
 
-        DB::transaction(function () use ($id, $source, $existingOverrides, $userId): void {
+        DB::transaction(function () use ($id, $source, $fz07Sales, $existingOverrides, $userId): void {
             DB::table('finance_reconciliations')->where('id', $id)->update([
                 'company_code' => $source['company_code'],
                 'overhandle_report_id' => $source['overhandle']['report_id'] ?? null,
@@ -120,6 +141,8 @@ final class FinanceReconciliationService
                 'updated_at' => now(),
             ]);
             $this->replaceSourceRows($id, $source, $existingOverrides, $userId);
+            app(\App\Services\Finance\Fz07SalesEvidenceService::class)->replaceInsideTransaction(
+                $id, (string)$source['source_fingerprint'], $fz07Sales);
             $this->recalculate($id, $userId);
         });
     }
@@ -130,6 +153,7 @@ final class FinanceReconciliationService
         if (! $entry) throw new InvalidArgumentException('Reconciliation tidak ditemukan.');
         if ($entry->status !== 'DRAFT') throw new InvalidArgumentException('Reconciliation POSTED tidak dapat diedit. Reopen dahulu untuk koreksi.');
 
+        app(\App\Services\ErpV11\I11SalesReconciliationService::class)->assertMutable($id);
         DB::transaction(function () use ($id, $payload, $userId): void {
             DB::table('finance_reconciliations')->where('id', $id)->update([
                 'discount_override_amount' => array_key_exists('discount_override_amount', $payload) ? $payload['discount_override_amount'] : DB::raw('discount_override_amount'),
@@ -172,6 +196,10 @@ final class FinanceReconciliationService
     public function post(string $id, string $journalDate, ?string $userId): array
     {
         $entry = $this->entry($id, true);
+        // I11 cutover: all NEW reconciliation posting must begin as a General Posting DRAFT.
+        if ($entry->status === 'DRAFT' && Schema::hasTable('finance_v11_i11_sales_recon_links')) {
+            throw new InvalidArgumentException('Posting langsung Reconciliation dinonaktifkan oleh I11. Gunakan Simpan DRAFT General Posting.');
+        }
         if ($entry->status !== 'DRAFT') {
             $existing = DB::table('finance_reconciliation_postings')
                 ->where('reconciliation_id', $id)->where('posting_version', (int) $entry->posting_version)
@@ -249,6 +277,10 @@ final class FinanceReconciliationService
 
     public function reopen(string $id, string $reversalDate, string $reason, ?string $userId): array
     {
+        // I11 journal reversal must run via I10 so both link registers remain consistent.
+        if (app(\App\Services\ErpV11\I11SalesReconciliationService::class)->hasLinks($id)) {
+            throw new InvalidArgumentException('Gunakan Unpost/Reversal dari General Posting V11, bukan Reopen Reconciliation legacy.');
+        }
         $entry = $this->entry($id, true);
         if ($entry->status === 'DRAFT') return ['id' => $id, 'already_draft' => true, 'reversals' => []];
         if ($entry->status !== 'POSTED') throw new InvalidArgumentException('Hanya reconciliation POSTED yang dapat direopen.');
@@ -303,6 +335,7 @@ final class FinanceReconciliationService
             $entry = DB::table('finance_reconciliations')->where('id',$id)->lockForUpdate()->first();
             if (! $entry) return 'DELETED';
             if ($entry->status !== 'DRAFT') throw new InvalidArgumentException('Hanya reconciliation DRAFT yang dapat dihapus.');
+            app(\App\Services\ErpV11\I11SalesReconciliationService::class)->assertMutable($id);
             $hasHistory = DB::table('finance_reconciliation_postings')->where('reconciliation_id',$id)->exists();
             $hasSettlementReference = Schema::hasTable('finance_settlement_sources')
                 && DB::table('finance_settlement_sources')->where('reconciliation_id',$id)->exists();
@@ -316,6 +349,8 @@ final class FinanceReconciliationService
             }
             // Delete children explicitly first only when no downstream reference exists.
             // double cascade paths (allocation -> payment and allocation -> rec).
+            // ERP-FZ07:DELETE-UNPOSTED-EVIDENCE — preserve on CANCELLED/history branch above.
+            DB::table('finance_fz07_sales_evidence')->where('reconciliation_id',$id)->delete();
             DB::table('finance_reconciliation_payment_allocations')->where('reconciliation_id',$id)->delete();
             DB::table('finance_reconciliation_scope_summaries')->where('reconciliation_id',$id)->delete();
             DB::table('finance_reconciliation_payments')->where('reconciliation_id',$id)->delete();
@@ -618,10 +653,7 @@ final class FinanceReconciliationService
 
     private function assertSourceCurrent(object $entry): void
     {
-        $current = $this->sourceService->build((string) $entry->outlet_id, (string) $entry->business_date);
-        if (! hash_equals((string) $entry->source_fingerprint, (string) $current['source_fingerprint'])) {
-            throw new InvalidArgumentException('Source Cashier/Overhandle berubah sejak draft disimpan. Klik Refresh Source sebelum posting.');
-        }
+        app(FinancePosFreshnessC03::class)->assertCurrent($entry);
     }
 
     private function assertResolved(object $entry): void

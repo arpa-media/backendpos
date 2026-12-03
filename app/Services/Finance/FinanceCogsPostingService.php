@@ -209,6 +209,7 @@ final class FinanceCogsPostingService
     {
         return DB::transaction(function() use($runId,$data,$userId): string {
             $run = DB::table('cogs_calculation_runs')->where('id',$runId)->lockForUpdate()->first();
+            app(\App\Services\ErpV11\I17HppCategoryPostingService::class)->assertLegacyCogsAllowed($runId);
             $this->assertClosedRun($run);
             $existing = DB::table('finance_cogs_postings')->where('cogs_calculation_run_id',$runId)->lockForUpdate()->first();
             if($existing) return (string)$existing->id;
@@ -266,9 +267,18 @@ final class FinanceCogsPostingService
             if(!$posting) throw new InvalidArgumentException('COGS Posting tidak ditemukan.');
             if($posting->status === 'POSTED') return;
             if($posting->status !== 'DRAFT') throw new InvalidArgumentException('Hanya COGS Posting DRAFT yang dapat diposting.');
+            // ERP-FZ12:LEGACY-POST-STOP — historical GL remains readable/reversible.
+            // New HPP/variance belongs to Finance F10 CoA V11 GP DRAFT, never F02 legacy auto-POST.
+            if (Schema::hasTable('finance_v11_i17_events') && Schema::hasTable('finance_f03_gp_v11_draft_lines'))
+                throw new InvalidArgumentException('POST COGS legacy dinonaktifkan. Gunakan COGS Posting V11 untuk membuat GP DRAFT.');
+            app(\App\Services\ErpV11\I17HppCategoryPostingService::class)->assertLegacyCogsAllowed((string)$posting->cogs_calculation_run_id);
             $run = DB::table('cogs_calculation_runs')->where('id',$posting->cogs_calculation_run_id)->first();
             $this->assertSourceFresh($posting,$run);
             if((float)$posting->final_cogs_value <= 0) throw new InvalidArgumentException('Final COGS bernilai 0. Posting dibatalkan.');
+            // ERP-V10-I15 BEGIN shared legacy/V10 GL serial guard (one anchored hunk).
+            app(\App\Services\Cogs\V10\I15LegacyPostingGuard::class)
+                ->assertLegacyPostAllowed((string)$posting->outlet_id,(string)$posting->period_from,(string)$posting->period_to);
+            // ERP-V10-I15 END shared legacy/V10 GL serial guard.
 
             foreach($this->buildAllocations($posting) as $allocation) {
                 $sourceKey = 'COGS:'.$posting->cogs_calculation_run_id.':V'.$posting->posting_version.':'.$allocation['marking'];

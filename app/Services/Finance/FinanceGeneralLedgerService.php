@@ -158,6 +158,80 @@ final class FinanceGeneralLedgerService
         ];
     }
 
+    /**
+     * I22: Resolve authorization, account and opening balance exactly once per CSV export.
+     * This is the same scoped query path as the paginated UI, without page-prefix rescans.
+     */
+    public function prepareStreamExport(string $accountId, array $filters, array $allowedOutletIds, bool $canIncludeCorporate): array
+    {
+        $filters['account_id'] = $accountId;
+        $normalized = $this->normalizeFilters($filters);
+        $scope = $this->resolveScope($normalized['scope'], $allowedOutletIds, $canIncludeCorporate);
+        $account = DB::table('finance_chart_of_accounts')->where('id', $accountId)
+            ->first(['id', 'code', 'name', 'account_type', 'normal_balance']);
+        if (! $account) throw new InvalidArgumentException('COA tidak ditemukan.');
+        $dateColumn = $normalized['date_basis'] === 'BUSINESS' ? 'e.business_date' : 'e.journal_date';
+        $opening = $this->openingBalance($normalized, $scope, $accountId, (string) $account->normal_balance, $dateColumn);
+        return [
+            'scope' => $scope,
+            'filters' => $normalized,
+            'account' => [
+                'id' => (string) $account->id, 'code' => (string) $account->code,
+                'name' => (string) $account->name, 'account_type' => (string) $account->account_type,
+                'normal_balance' => (string) $account->normal_balance,
+            ],
+            'opening_balance' => round($opening, 2),
+        ];
+    }
+
+    /**
+     * I22: One ordered SQL cursor; no COUNT/OFFSET/prefix query for every CSV page.
+     * The row callback writes directly into the HTTP response. Ordinary UI pagination
+     * and all visibility / marking / outlet rules remain unchanged.
+     *
+     * Note: PDO drivers can still buffer their result internally; benchmark memory
+     * on the production driver before enabling very large exports.
+     */
+    public function streamPreparedExportRows(array $prepared, callable $emit): float
+    {
+        $filters = $prepared['filters'];
+        $scope = $prepared['scope'];
+        $account = $prepared['account'];
+        $dateColumn = $filters['date_basis'] === 'BUSINESS' ? 'e.business_date' : 'e.journal_date';
+        $query = $this->baseLinesQuery($scope, $filters, true)
+            ->where('l.account_id', $account['id'])
+            ->leftJoin('outlets as o', 'o.id', '=', 'e.outlet_id');
+        if ($filters['date_from']) $query->where($dateColumn, '>=', $filters['date_from']);
+        if ($filters['date_to']) $query->where($dateColumn, '<=', $filters['date_to']);
+        $query->orderBy($dateColumn)->orderBy('e.journal_no')->orderBy('l.line_no')->orderBy('l.id')
+            ->select([
+                'l.line_no', 'l.description as line_description', 'l.debit', 'l.credit',
+                'e.journal_no', 'e.journal_date', 'e.business_date', 'e.company_code',
+                'e.marking', 'e.source_type', 'e.reference_no', 'e.description as journal_description',
+                'o.name as outlet_name',
+            ]);
+        $running = (float) $prepared['opening_balance'];
+        foreach ($query->cursor() as $row) {
+            $movement = $this->signedBalance((string) $account['normal_balance'], (float) $row->debit, (float) $row->credit);
+            $running = round($running + $movement, 2);
+            $emit([
+                'journal_date' => (string) $row->journal_date,
+                'business_date' => (string) $row->business_date,
+                'journal_no' => (string) $row->journal_no,
+                'source_type' => (string) $row->source_type,
+                'reference_no' => $row->reference_no ? (string) $row->reference_no : null,
+                'company_code' => (string) $row->company_code,
+                'outlet_name' => $row->outlet_name ? (string) $row->outlet_name : 'Corporate',
+                'marking' => (string) $row->marking,
+                'description' => (string) ($row->line_description ?: $row->journal_description ?: ''),
+                'debit' => round((float) $row->debit, 2),
+                'credit' => round((float) $row->credit, 2),
+                'running_balance' => $running,
+            ]);
+        }
+        return $running;
+    }
+
     public function transactions(array $filters, array $allowedOutletIds, bool $canIncludeCorporate): array
     {
         $normalized = $this->normalizeFilters($filters);
@@ -570,7 +644,7 @@ final class FinanceGeneralLedgerService
 
         if (str_starts_with($scope,'PT:')) {
             $company = strtoupper(substr($scope,3));
-            if (! in_array($company,['BKJB','MDMF'],true)) throw new InvalidArgumentException('PT harus BKJB atau MDMF.');
+            if (! in_array($company,['BKJB','MDMF','APB'],true)) throw new InvalidArgumentException('PT harus BKJB, MDMF, atau APB.');
             // Journal stores company_code at posting time. Do not reclassify historical GL
             // using today's outlet→PT mapping; restrict by access IDs and stored company_code.
             return ['kind'=>'PT','value'=>'PT:'.$company,'label'=>'PT '.$company,'outlet_id'=>null,'outlet_ids'=>$allowed,'company_code'=>$company,'include_corporate'=>$canIncludeCorporate];

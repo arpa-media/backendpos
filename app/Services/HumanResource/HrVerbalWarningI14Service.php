@@ -24,15 +24,37 @@ class HrVerbalWarningI14Service
 
     public function index(Request $request): array
     {
+        // ERP-V4 I07: pagination is opt-in to preserve older clients that
+        // expect the legacy {items: [...]} up-to-300 response.
+        $paged = $request->has('page') || $request->has('per_page');
+        $filters = $paged ? $request->validate([
+            'page' => ['nullable', 'integer', 'min:1'],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+        ]) : [];
+        $perPage = min(100, max(1, (int) ($filters['per_page'] ?? 25)));
         $allowed = $this->scope->allowedOutletIds($request);
-        if ($allowed === []) return ['items'=>[]];
-        $rows = HrVerbalWarning::query()
+        if ($allowed === []) {
+            if ($paged) return ['items' => [], 'pagination' => ['page' => (int) ($filters['page'] ?? 1), 'per_page' => $perPage, 'total' => 0, 'last_page' => 1, 'from' => null, 'to' => null]];
+            return ['items' => []];
+        }
+        $query = HrVerbalWarning::query()
             ->join('employees as e','e.id','=','HR_verbal_warnings.employee_id')
             ->leftJoin('outlets as o','o.id','=','HR_verbal_warnings.outlet_id')
             ->leftJoin('users as u','u.id','=','HR_verbal_warnings.created_by_user_id')
             ->whereIn('HR_verbal_warnings.outlet_id',$allowed)
             ->orderByDesc('HR_verbal_warnings.issue_date')->orderByDesc('HR_verbal_warnings.created_at')
-            ->limit(300)->get(['HR_verbal_warnings.*','e.full_name','e.nisj','o.name as outlet_name','u.name as created_by_name']);
+            ->orderByDesc('HR_verbal_warnings.id');
+        $columns = ['HR_verbal_warnings.*','e.full_name','e.nisj','o.name as outlet_name','u.name as created_by_name'];
+        if ($paged) {
+            $rows = $query->paginate($perPage, $columns);
+            return [
+                'items' => $rows->getCollection()->map(fn($r) => $this->payload($r))->values()->all(),
+                'pagination' => ['page' => $rows->currentPage(), 'per_page' => $rows->perPage(),
+                    'total' => $rows->total(), 'last_page' => $rows->lastPage(),
+                    'from' => $rows->firstItem(), 'to' => $rows->lastItem()],
+            ];
+        }
+        $rows = $query->limit(300)->get($columns);
         return ['items'=>$rows->map(fn($r)=>$this->payload($r))->values()->all()];
     }
 

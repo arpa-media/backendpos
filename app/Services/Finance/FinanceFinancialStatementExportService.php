@@ -3,6 +3,8 @@
 namespace App\Services\Finance;
 
 use Illuminate\Support\Str;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
 
 final class FinanceFinancialStatementExportService
@@ -15,6 +17,14 @@ final class FinanceFinancialStatementExportService
     public function options(array $allowedOutletIds, bool $canIncludeCorporate): array
     {
         $options = $this->statements->options($allowedOutletIds, $canIncludeCorporate);
+        // Finance FinancialStatementService is still a LEGACY ledger consumer.
+        // Never claim this workbook is a certified V11 PT financial statement.
+        $options['source_certification'] = [
+            'ledger' => 'LEGACY_HISTORICAL',
+            'v11_certified' => false,
+            'export_allowed' => !$this->postedPtJournalExists(),
+            'message' => 'XLSX ini berasal dari ledger legacy historis, bukan laporan CoA V11 tersertifikasi. Jika jurnal PT V11 sudah POSTED, export diblokir sampai F13 cutover.',
+        ];
         $options['reports'] = [
             ['key'=>'profit-loss','label'=>'Profit & Loss','description'=>'Laporan laba rugi periode berjalan dengan periode pembanding.'],
             ['key'=>'balance-sheet','label'=>'Balance Sheet','description'=>'Neraca posisi keuangan pada tanggal tertentu dengan tanggal pembanding.'],
@@ -28,6 +38,9 @@ final class FinanceFinancialStatementExportService
      */
     public function export(string $report, array $filters, array $allowedOutletIds, bool $canIncludeCorporate, ?string $actorName = null): array
     {
+        if ($this->postedPtJournalExists()) {
+            throw new InvalidArgumentException('F12-D: export laporan legacy diblokir karena sudah ada jurnal PT V11 POSTED. Tunggu sertifikasi pembaca laporan F13.');
+        }
         $report = strtolower(trim($report));
         $actorName = trim((string)$actorName) ?: 'POS Finance';
         $generatedAt = now()->format('Y-m-d H:i:s');
@@ -186,12 +199,12 @@ final class FinanceFinancialStatementExportService
     private function metadataRows(string $title,array $scope,string $period,string $comparative,string $marking,string $generatedAt,string $note): array
     {
         return [
-            $this->row([$this->t($title,1)],28),
+            $this->row([$this->t('HISTORICAL LEGACY · '.$title,1)],28),
             $this->row([$this->t('Entity / Scope',2),$this->t($this->scopeLabel($scope),3)]),
             $this->row([$this->t('Current Period',2),$this->t($period,3)]),
             $this->row([$this->t('Comparative',2),$this->t($comparative,3)]),
             $this->row([$this->t('Marking',2),$this->t(strtoupper($marking),3)]),
-            $this->row([$this->t($note.' · Generated '.$generatedAt,12)],20),
+            $this->row([$this->t('NOT CERTIFIED AS V11 · '.$note.' · Generated '.$generatedAt,12)],20),
         ];
     }
 
@@ -208,9 +221,15 @@ final class FinanceFinancialStatementExportService
     private function filename(string $prefix,array $scope,string $period,string $marking): string
     {
         $scopePart=strtoupper((string)($scope['value']??$scope['kind']??'ALL'));
-        $raw=$prefix.'_'.$scopePart.'_'.$period.'_'.strtoupper($marking).'.xlsx';
+        $raw='LEGACY_'.$prefix.'_'.$scopePart.'_'.$period.'_'.strtoupper($marking).'.xlsx';
         $raw=preg_replace('/[^A-Za-z0-9._-]+/','_',$raw)?:($prefix.'.xlsx');
         return trim($raw,'_');
+    }
+
+    private function postedPtJournalExists(): bool
+    {
+        return Schema::hasTable('finance_pt_journal_entries')
+            && DB::table('finance_pt_journal_entries')->where('status','POSTED')->exists();
     }
 
     private function row(array $cells, ?float $height=null): array

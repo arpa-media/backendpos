@@ -38,9 +38,12 @@ class GeneralAffairTicketWorkflowController extends Controller
      */
     public function managerUpdate(Request $request, string $id): JsonResponse
     {
-        // I20 keeps manager operational edits available after a ticket has entered
-        // Proses Pengerjaan. Requester edits remain locked by requesterUpdate().
-        $this->validateManagerOperationalFields($request);
+        // Status-only I15 transitions run through the same permission-guarded
+        // endpoint and may move legacy no-executor tickets to Peninjauan/Pending.
+        // Manager form edits and creation retain the strict I20 executor rule.
+        if (! $request->attributes->get('ga_i15_status_only', false)) {
+            $this->validateManagerOperationalFields($request);
+        }
 
         return DB::transaction(function () use ($request, $id): JsonResponse {
             $ticket = Ticket::query()->lockForUpdate()->find($id);
@@ -49,11 +52,20 @@ class GeneralAffairTicketWorkflowController extends Controller
             $beforeStatus = (string) $ticket->status;
             $targetStatus = $request->has('status') ? strtoupper(trim((string) $request->input('status'))) : $beforeStatus;
             if ($targetStatus !== $beforeStatus) {
-                $this->workflow->assertTransitionAllowed($ticket, $targetStatus);
+                $request->validate(['workflow_note' => ['nullable', 'string', 'max:3000']]);
+                $this->workflow->assertTransitionAllowed(
+                    $ticket, $targetStatus, $request->input('workflow_note')
+                );
+                if (in_array($targetStatus, ['PENGAJUAN', 'PROSES_PENGERJAAN', 'REPORT', 'SELESAI'], true)
+                    && blank($request->input('executor_name', $ticket->executor_name))) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'executor_name' => ['Eksekutor wajib diisi sebelum status operasional dipilih.'],
+                    ]);
+                }
             }
 
             $response = app(GeneralAffairTicketController::class)->managerUpdate($request, $id);
-            if ($targetStatus !== $beforeStatus) {
+            if ($targetStatus !== $beforeStatus && ! $request->attributes->get('ga_i15_status_only', false)) {
                 $this->workflow->recordTransitionNote(
                     $ticket->fresh(),
                     $request->user(),
@@ -180,12 +192,15 @@ class GeneralAffairTicketWorkflowController extends Controller
                 ]);
             }
 
-            $this->workflow->assertTransitionAllowed($ticket, $to);
+            $this->workflow->assertTransitionAllowed($ticket, $to, $data['note'] ?? null);
 
-            // Clone the framework request so validation/container/user resolvers remain intact.
+            // Clone the request for status-only mutation, not an arbitrary form edit.
+            // The GA I20 form validator is bypassed ONLY for this internal route.
+            // The external transition route still requires ga.ticketing.update.
             $forward = clone $request;
-            $forward->replace(['status' => $to]);
-            $response = app(GeneralAffairTicketController::class)->managerUpdate($forward, $id);
+            $forward->replace(['status' => $to, 'workflow_note' => $data['note'] ?? null]);
+            $forward->attributes->set('ga_i15_status_only', true);
+            $response = app(self::class)->managerUpdate($forward, $id);
             $this->workflow->recordTransitionNote($ticket->fresh(), $request->user(), $data['note'] ?? null, $from, $to);
 
             $fresh = Ticket::query()->findOrFail($id);

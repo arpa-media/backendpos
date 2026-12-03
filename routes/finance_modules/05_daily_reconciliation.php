@@ -21,6 +21,10 @@ Route::prefix('api/v1/finance/reconciliations')
         Route::get('/{id}', [FinanceReconciliationController::class, 'show'])
             ->middleware('permission_or_snapshot:finance.reconciliation.view')
             ->name('finance.iter05.reconciliation.show');
+        // ERP-FZ07:SALES-DETAIL-ROUTE — same Sanctum/Spatie+Access Matrix view grant.
+        Route::get('/{id}/fz07-sales', [FinanceReconciliationController::class, 'salesEvidence'])
+            ->middleware('permission_or_snapshot:finance.reconciliation.view')
+            ->name('finance.fz07.reconciliation.sales');
         Route::put('/{id}', [FinanceReconciliationController::class, 'update'])
             ->middleware('permission_or_snapshot:finance.reconciliation.update')
             ->name('finance.iter05.reconciliation.update');

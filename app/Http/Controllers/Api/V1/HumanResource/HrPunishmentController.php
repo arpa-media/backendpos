@@ -78,7 +78,7 @@ class HrPunishmentController extends Controller
 
     public function convertRecommendation(Request $request, string $id): JsonResponse
     {
-        $data=$request->validate(['issue_date'=>['required','date'],'effective_date'=>['required','date'],'reason'=>['nullable','string','max:5000'],'company_code'=>['nullable',Rule::in(['BKJB','MDMF'])],'template_key'=>['nullable','string','max:80']]);
+        $data=$request->validate(['issue_date'=>['required','date'],'effective_date'=>['required','date'],'reason'=>['nullable','string','max:5000'],'sp_level'=>['nullable','integer','min:1','max:3'],'company_code'=>['nullable',Rule::in(['BKJB','MDMF'])],'template_key'=>['nullable','string','max:80']]);
         return ApiResponse::ok($this->service->convertRecommendation($request,$id,$data,$request->user()), 'Draft SP berhasil dibuat.', 201);
     }
 

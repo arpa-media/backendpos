@@ -24,6 +24,8 @@ final class StockSkuCoreImportAdapter
             'barcode' => ['barcode', 'kode barcode'],
             'notes' => ['notes', 'note', 'catatan'],
             'sku_type' => ['sku_type', 'type', 'tipe', 'bar kitchen'],
+            // ERP V5 I07: chunk importer has independent header alias resolver.
+            'method' => ['method', 'sku method', 'metode', 'metode sku', 'wh os'],
             'is_active' => ['is_active', 'aktif', 'status aktif', 'status'],
         ];
     }
@@ -88,8 +90,16 @@ final class StockSkuCoreImportAdapter
         }
         if (array_key_exists('sku_type', $data)) {
             $type = strtolower(trim((string) $data['sku_type']));
-            if ($type !== '' && ! in_array($type, ['bar', 'kitchen'], true)) $errors[] = $this->error('sku_type', $type, 'Gunakan bar atau kitchen.');
+            // ERP V5 I07: utensils valid for chunk import.
+            if ($type !== '' && ! in_array($type, ['bar', 'kitchen', 'utensils'], true)) $errors[] = $this->error('sku_type', $type, 'Gunakan bar, kitchen, atau utensils.');
             else $attributes['sku_type'] = $type === '' ? null : $type;
+        }
+        // ERP V5 I07: blank/absent method preserves existing row on chunk import.
+        if (array_key_exists('method', $data)) {
+            $method = strtoupper(trim((string) $data['method']));
+            if ($method !== '' && ! in_array($method, ['WH', 'OS'], true)) $errors[] = $this->error('method', $method, 'Gunakan WH atau OS.');
+            elseif ($method !== '') $attributes['method'] = $method;
+            elseif (! $existing) $attributes['method'] = 'WH';
         }
         if (array_key_exists('is_active', $data)) {
             $active = $this->booleanValue((string) $data['is_active']);

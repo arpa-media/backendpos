@@ -107,6 +107,8 @@ class StockSkuController extends StockInventoryBaseController
             'notes' => filled($data['notes'] ?? null) ? trim($data['notes']) : null,
             'is_active' => (bool) ($data['is_active'] ?? true),
             'sku_type' => $data['sku_type'] ?? null,
+            // ERP V5 I07: new SKU defaults to WH.
+            'method' => $data['method'] ?? 'WH',
             'created_by_user_id' => $userId,
             'updated_by_user_id' => $userId,
         ]);
@@ -131,6 +133,8 @@ class StockSkuController extends StockInventoryBaseController
             'notes' => filled($data['notes'] ?? null) ? trim($data['notes']) : null,
             'is_active' => (bool) ($data['is_active'] ?? true),
             'sku_type' => $data['sku_type'] ?? null,
+            // ERP V5 I07: legacy update payload must not reset OS back to WH.
+            'method' => $data['method'] ?? ($sku->method ?: 'WH'),
             'updated_by_user_id' => $request->user()?->id,
         ])->save();
 
@@ -162,7 +166,9 @@ class StockSkuController extends StockInventoryBaseController
             'q' => ['nullable', 'string', 'max:120'],
             'category_id' => ['nullable', 'ulid'],
             'is_active' => ['nullable', 'boolean'],
-            'sku_type' => ['nullable', Rule::in(['bar', 'kitchen'])],
+            // ERP V5 I07: filter utensil type and procurement method at server.
+            'sku_type' => ['nullable', Rule::in(['bar', 'kitchen', 'utensils'])],
+            'method' => ['nullable', Rule::in(['WH', 'OS'])],
         ];
         if ($withPagination) $rules['per_page'] = ['nullable', 'integer', 'min:1', 'max:200'];
         return $request->validate($rules);
@@ -181,6 +187,8 @@ class StockSkuController extends StockInventoryBaseController
         }
         if (! empty($filters['category_id'])) $query->where('category_id', $filters['category_id']);
         if (! empty($filters['sku_type'])) $query->where('sku_type', $filters['sku_type']);
+        // ERP V5 I07: actual DB method filter; never filter client-only.
+        if (! empty($filters['method'])) $query->where('method', $filters['method']);
         if (array_key_exists('is_active', $filters)) $query->where('is_active', (bool) $filters['is_active']);
         return $query;
     }
@@ -195,7 +203,9 @@ class StockSkuController extends StockInventoryBaseController
             'barcode' => ['nullable', 'string', 'max:100', Rule::unique('stk_skus', 'barcode')->ignore($ignoreId)],
             'notes' => ['nullable', 'string', 'max:2000'],
             'is_active' => ['nullable', 'boolean'],
-            'sku_type' => ['nullable', Rule::in(['bar', 'kitchen'])],
+            // ERP V5 I07: required when supplied; omitted on legacy clients remains compatible.
+            'sku_type' => ['nullable', Rule::in(['bar', 'kitchen', 'utensils'])],
+            'method' => ['sometimes', 'required', Rule::in(['WH', 'OS'])],
         ]);
     }
 
@@ -208,6 +218,8 @@ class StockSkuController extends StockInventoryBaseController
             'barcode' => $sku->barcode,
             'notes' => $sku->notes,
             'sku_type' => $sku->sku_type,
+            // ERP V5 I07: all old SKU are WH after migration.
+            'method' => (string) ($sku->method ?: 'WH'),
             'is_active' => (bool) $sku->is_active,
             'category_id' => (string) $sku->category_id,
             'category' => $sku->category ? [

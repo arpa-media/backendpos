@@ -262,6 +262,12 @@ class StockRequestDraftPoBridgeService
                 (string) $po->po_number,
             );
         }, 3);
+        // ERP-FZ05:STOCK-ACC-RUN — PR/PO already approved; draft GP failure never unapproves them.
+        if ($action === 'APPROVE') {
+            app(\App\Services\Finance\Fz05PurchasingPoService::class)->afterStockApproval(
+                $stockRequestId, (string) $actor->id
+            );
+        }
     }
 
     public function assertPurchaseOrderApproved(WarehouseStockRequest $stockRequest): PurchaseOrder

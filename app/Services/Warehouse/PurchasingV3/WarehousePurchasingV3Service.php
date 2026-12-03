@@ -512,14 +512,16 @@ class WarehousePurchasingV3Service
 
     public function completeStockIn(string $id, string $warehouseId, array $payload, string $userId, bool $fromStagedCheck = false): array
     {
-        DB::transaction(function () use ($id, $warehouseId, $payload, $userId): void {
+        // ERP_V5_I03_COMPLETE_PO_SCOPE_GUARD: snapshot context outside DB closure.
+        $requiresDirectCheckpointValidation = ! $fromStagedCheck;
+        DB::transaction(function () use ($id, $warehouseId, $payload, $userId, $requiresDirectCheckpointValidation): void {
             $order = DB::table('wh_supplier_purchase_orders')->where('id', $id)->where('warehouse_id', $warehouseId)->lockForUpdate()->first();
             if (! $order) abort(404);
             if ((int) ($order->flow_version ?? 2) !== 3) throw ValidationException::withMessages(['flow_version' => ['PO legacy bersifat read-only pada flow v3.']]);
             if ($order->status === 'completed') return; // Preserve idempotent retries of older clients.
             // Do not allow the pre-existing direct completion API to bypass a staged
             // Logistic check. Legacy requests with no checkpoint remain supported.
-            if (!$fromStagedCheck && DB::getSchemaBuilder()->hasTable('wh_v13_i18_stock_in_states')
+            if ($requiresDirectCheckpointValidation && DB::getSchemaBuilder()->hasTable('wh_v13_i18_stock_in_states')
                 && DB::table('wh_v13_i18_stock_in_states')->where('purchase_order_id', $id)->exists()) {
                 throw ValidationException::withMessages(['stock_in' => [
                     'PO sudah memakai pengecekan bertahap. Selesaikan melalui menu Logistic Stock In dan Complete PO.',

@@ -33,19 +33,21 @@ final class FinanceFinancialStatementService
 
         $companies=Schema::hasTable('finance_companies')
             ?DB::table('finance_companies')->where('is_active',true)->orderBy('code')->get(['code','name'])->map(fn($r)=>(array)$r)->all()
-            :[['code'=>'BKJB','name'=>'PT BKJB'],['code'=>'MDMF','name'=>'PT MDMF']];
+            :[['code'=>'BKJB','name'=>'PT BKJB'],['code'=>'MDMF','name'=>'PT MDMF'],['code'=>'APB','name'=>'PT APB']];
 
         return [
             'companies'=>$companies,'outlets'=>$outlets,'markings'=>self::MARKINGS,
             'pl_date_bases'=>['JOURNAL','BUSINESS'],'cash_flow_sections'=>self::CF_SECTIONS,
             'can_include_corporate'=>$canIncludeCorporate,
+            'business_date'=>now('Asia/Makassar')->toDateString(),
+            'consolidation'=>['ready'=>false,'reason'=>'Eliminasi AR/AP dan penjualan/HPP antar-PT belum divalidasi. Gunakan ALL sebagai agregasi, bukan konsolidasi.'],
         ];
     }
 
     public function balanceSheet(array $filters,array $allowedOutletIds,bool $canIncludeCorporate): array
     {
         $scope=$this->resolveScope((string)($filters['scope']??'ALL'),$allowedOutletIds,$canIncludeCorporate);
-        $marking=$this->marking($filters['marking']??'ALL');
+        $marking=$this->marking($filters['marking']??'UNMARKING');
         $asOf=(string)($filters['as_of']??now()->toDateString());
         $compareAsOf=(string)($filters['compare_as_of']??date('Y-m-d',strtotime($asOf.' -1 month')));
 
@@ -119,7 +121,7 @@ final class FinanceFinancialStatementService
     public function profitLoss(array $filters,array $allowedOutletIds,bool $canIncludeCorporate): array
     {
         $scope=$this->resolveScope((string)($filters['scope']??'ALL'),$allowedOutletIds,$canIncludeCorporate);
-        $marking=$this->marking($filters['marking']??'ALL');
+        $marking=$this->marking($filters['marking']??'UNMARKING');
         $basis=strtoupper((string)($filters['date_basis']??'BUSINESS'));
         if(!in_array($basis,['JOURNAL','BUSINESS'],true))$basis='BUSINESS';
 
@@ -166,7 +168,7 @@ final class FinanceFinancialStatementService
     public function cashFlow(array $filters,array $allowedOutletIds,bool $canIncludeCorporate): array
     {
         $scope=$this->resolveScope((string)($filters['scope']??'ALL'),$allowedOutletIds,$canIncludeCorporate);
-        $marking=$this->marking($filters['marking']??'ALL');
+        $marking=$this->marking($filters['marking']??'UNMARKING');
         $from=(string)($filters['date_from']??now()->startOfMonth()->toDateString());
         $to=(string)($filters['date_to']??now()->toDateString());
         $compareFrom=(string)($filters['compare_from']??date('Y-m-d',strtotime($from.' -1 month')));
@@ -391,7 +393,13 @@ final class FinanceFinancialStatementService
 
     private function applyScope(Builder $q,array $scope): void
     {
-        if($scope['kind']==='OUTLET'){$q->where('e.outlet_id',$scope['outlet_id']);return;}
+        if($scope['kind']==='OUTLET'){
+            $q->where('e.outlet_id',$scope['outlet_id']);
+            // Outlet mapping is selected from authorized options only.
+            return;
+        }
+        // I21 Security: PT selection MUST NOT bypass outlet authorization.
+        // Never return all PT journals just because a user can select PT in UI.
         if($scope['kind']==='PT')$q->where('e.company_code',$scope['company_code']);
         $ids=$scope['outlet_ids'];$corporate=(bool)$scope['include_corporate'];
         $q->where(function($qq)use($ids,$corporate):void{
@@ -411,15 +419,16 @@ final class FinanceFinancialStatementService
             return ['kind'=>'OUTLET','value'=>$raw,'label'=>(string)$row->name,'outlet_id'=>$id,'outlet_ids'=>[$id],'company_code'=>$row->company_code?(string)$row->company_code:null,'include_corporate'=>false];
         }
         if(str_starts_with($raw,'PT:')){
-            $company=strtoupper(substr($raw,3));if(!in_array($company,['BKJB','MDMF'],true))throw new InvalidArgumentException('PT harus BKJB atau MDMF.');
+            $company=strtoupper(substr($raw,3));if(!in_array($company,['BKJB','MDMF','APB'],true))throw new InvalidArgumentException('PT harus BKJB, MDMF, atau APB.');
             return ['kind'=>'PT','value'=>'PT:'.$company,'label'=>'PT '.$company,'outlet_id'=>null,'outlet_ids'=>$allowed,'company_code'=>$company,'include_corporate'=>$canIncludeCorporate];
         }
-        return ['kind'=>'ALL','value'=>'ALL','label'=>'ALL','outlet_id'=>null,'outlet_ids'=>$allowed,'company_code'=>null,'include_corporate'=>$canIncludeCorporate];
+        if($raw!=='ALL')throw new InvalidArgumentException('Scope laporan tidak dikenali; pilih ALL, PT, atau OUTLET yang tersedia.');
+        return ['kind'=>'ALL','value'=>'ALL','label'=>'Gabungan (agregasi, tanpa eliminasi)','outlet_id'=>null,'outlet_ids'=>$allowed,'company_code'=>null,'include_corporate'=>$canIncludeCorporate];
     }
 
     private function marking(mixed $value): string
     {
-        $v=strtoupper(trim((string)$value));return in_array($v,self::MARKINGS,true)?$v:'ALL';
+        $v=strtoupper(trim((string)$value));return in_array($v,self::MARKINGS,true)?$v:'UNMARKING';
     }
     private function bsAmount(string $section,float $debit,float $credit): float{return $section==='ASSET'?$debit-$credit:$credit-$debit;}
     private function plAmount(string $section,float $debit,float $credit): float{return in_array($section,['REVENUE','OTHER_INCOME'],true)?$credit-$debit:$debit-$credit;}

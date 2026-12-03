@@ -40,11 +40,13 @@ final class WarehouseStockInV13I18Service
         return $rows->keyBy('id')->all();
     }
 
-    private function recorded(string $poId): array
+    // V5-I11-CYCLE-RECORDED: only current check cycle counts towards receiving or PO posting.
+    private function recorded(string $poId, int $cycle = 1): array
     {
         $rows = DB::table('wh_v13_i18_stock_in_receipt_items as l')
             ->join('wh_v13_i18_stock_in_receipts as r', 'r.id', '=', 'l.receipt_id')
-            ->where('r.purchase_order_id', $poId)->orderBy('r.created_at')->orderBy('r.id')
+            ->where('r.purchase_order_id', $poId)->where('r.check_cycle', $cycle)
+            ->orderBy('r.created_at')->orderBy('r.id')
             ->select('l.*', 'r.id as receipt_ref')->get();
         $total = []; $first = [];
         foreach ($rows as $row) {
@@ -70,7 +72,9 @@ final class WarehouseStockInV13I18Service
     {
         [$po, $si] = $this->order($poId, $warehouseId);
         $state = DB::table('wh_v13_i18_stock_in_states')->where('purchase_order_id', $poId)->first();
-        [$totals, $first] = $this->recorded($poId);
+        // V5-I11-CYCLE-PROGRESS: restart never reuses archived accepted quantities.
+        $cycle = (int) ($state?->check_cycle ?? 1);
+        [$totals, $first] = $this->recorded($poId, $cycle);
         $items = [];
         $allFull = true;
         foreach ($this->items((string) $si->id) as $id => $item) {
@@ -104,11 +108,15 @@ final class WarehouseStockInV13I18Service
                 ->where('event_type', 'FINISH_SHORT')->orderByDesc('created_at')->orderByDesc('id')->first()
             : null;
         $reviewPayload = $review ? json_decode((string) $review->payload, true) : null;
-        $receiptCount = DB::table('wh_v13_i18_stock_in_receipts')->where('purchase_order_id', $poId)->count();
+        // V5-I11-CYCLE-HISTORY: historical evidence is immutable; only active receipts count.
+        $receiptCount = DB::table('wh_v13_i18_stock_in_receipts')
+            ->where('purchase_order_id', $poId)->where('check_cycle', $cycle)->count();
+        $archivedReceiptCount = DB::table('wh_v13_i18_stock_in_receipts')
+            ->where('purchase_order_id', $poId)->where('check_cycle', '<', $cycle)->count();
         $hasReceipt = array_sum($totals) > 0 && $receiptCount > 0;
         $history = DB::table('wh_v13_i18_stock_in_receipts')
             ->where('purchase_order_id', $poId)->orderByDesc('received_at')->orderByDesc('id')
-            ->limit(100)->get(['id','request_key','received_at','created_by_user_id']);
+            ->limit(100)->get(['id','request_key','received_at','created_by_user_id','check_cycle']);
         $checkEvents = DB::table('wh_stock_in_check_events')
             ->where('purchase_order_id', $poId)->orderByDesc('created_at')->orderByDesc('id')
             ->limit(30)->get(['id', 'event_type', 'payload', 'created_by_user_id', 'created_at']);
@@ -125,7 +133,9 @@ final class WarehouseStockInV13I18Service
             'review_reason' => $reviewPayload['reason'] ?? null,
             'reviewed_at' => $review?->created_at,
             'fully_received' => $allFull, 'items' => $items,
-            'receipt_count' => $receiptCount,
+            // V5-I11-CYCLE-PAYLOAD: surface generation and archived evidence without mixing totals.
+            'check_cycle' => $cycle,
+            'receipt_count' => $receiptCount, 'archived_receipt_count' => $archivedReceiptCount,
             'check_events' => $checkEvents->map(function ($event) {
                 $payload = json_decode((string) $event->payload, true) ?: [];
                 return [
@@ -137,6 +147,9 @@ final class WarehouseStockInV13I18Service
                 ];
             })->all(),
             'receipts' => $history->map(fn ($r) => [
+                // V5-I11-CYCLE-RECEIPTS: archived receipts are visible but never included in totals.
+                'check_cycle' => (int) $r->check_cycle,
+                'is_archived' => (int) $r->check_cycle < $cycle,
                 'id' => (string) $r->id, 'request_key' => $r->request_key, 'received_at' => $r->received_at,
                 'created_by_user_id' => $r->created_by_user_id,
                 'lines' => ($lineHistory->get($r->id) ?? collect())->map(fn ($l) => [
@@ -163,9 +176,14 @@ final class WarehouseStockInV13I18Service
                 if (!$old) $this->fail('Stock In sudah diselesaikan. Tidak dapat menerima partial baru.');
             }
             $items = $this->items((string) $si->id);
-            [$totals, $first] = $this->recorded($poId);
+            // V5-I11-CYCLE-PARTIAL: replay from a prior inspection cannot submit to a new cycle.
+            $cycle = (int) ($state?->check_cycle ?? 1);
+            [$totals, $first] = $this->recorded($poId, $cycle);
             $replay = DB::table('wh_v13_i18_stock_in_receipts')->where('purchase_order_id', $poId)
                 ->where('request_key', $payload['request_key'])->first();
+            if ($replay && (int) $replay->check_cycle !== $cycle) {
+                $this->fail('Request key berasal dari siklus Stock In lama. Muat ulang halaman dan ulangi input.');
+            }
             $canonical = [];
             foreach ($payload['items'] as $raw) {
                 $id = (string) $raw['stock_in_item_id'];
@@ -225,6 +243,8 @@ final class WarehouseStockInV13I18Service
             $receiptId = (string) Str::ulid();
             DB::table('wh_v13_i18_stock_in_receipts')->insert([
                 'id' => $receiptId, 'purchase_order_id' => $poId, 'stock_in_id' => $si->id,
+                // V5-I11-CYCLE-INSERT: persistent generation, old receipt rows never deleted.
+                'check_cycle' => $cycle,
                 'request_key' => $payload['request_key'], 'payload_hash' => $hash,
                 'created_by_user_id' => $userId, 'received_at' => now(), 'created_at' => now(), 'updated_at' => now(),
             ]);
@@ -254,7 +274,8 @@ final class WarehouseStockInV13I18Service
             // Repeated clicks cannot generate another completion event or change a reviewed result.
             if (in_array($state->status, ['READY', 'REVIEW'], true)) return;
 
-            [$totals] = $this->recorded($poId);
+            // V5-I11-CYCLE-FINISH: only the restarted check can be finished.
+            [$totals] = $this->recorded($poId, (int) ($state->check_cycle ?? 1));
             $lines = [];
             $receivedTotal = 0;
             $shortTotal = 0;
@@ -334,6 +355,43 @@ final class WarehouseStockInV13I18Service
         return $this->progress($poId, $warehouseId);
     }
 
+    /** V5-I11-RESTART: begin a clean physical check, preserve every old receipt and event. */
+    public function restart(string $poId, string $warehouseId, string $userId, string $reason): array
+    {
+        DB::transaction(function () use ($poId, $warehouseId, $userId, $reason): void {
+            [$po, $si] = $this->order($poId, $warehouseId, true);
+            if ($po->status !== 'stock_in_prepare' || $si->status !== 'draft' || $si->ledger_posting_id
+                || DB::table('wh_stock_in_documents')->where('stock_in_id', (string) $si->id)->exists()) {
+                $this->fail('PO sudah diselesaikan atau memiliki posting stok. Stock In tidak dapat diulang.');
+            }
+            $state = DB::table('wh_v13_i18_stock_in_states')
+                ->where('purchase_order_id', $poId)->lockForUpdate()->first();
+            if (!$state || !in_array($state->status, ['READY', 'REVIEW'], true)) {
+                $this->fail('Ulang Stock In hanya tersedia setelah pengecekan selesai, sebelum Complete PO.');
+            }
+            $reason = trim($reason);
+            if (mb_strlen($reason) < 10 || mb_strlen($reason) > 1000) {
+                $this->fail('Alasan Ulang Stock In wajib 10–1000 karakter.');
+            }
+            // PO row & check-state locks serialize against Complete PO and repeated restarts.
+            $previous = (int) ($state->check_cycle ?? 1);
+            $next = $previous + 1;
+            DB::table('wh_stock_in_check_events')->insert([
+                'id' => (string) Str::ulid(), 'purchase_order_id' => $poId,
+                'stock_in_id' => (string) $si->id, 'event_type' => 'RESTART',
+                'payload' => json_encode([
+                    'reason' => $reason, 'archived_cycle' => $previous, 'new_cycle' => $next,
+                ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR),
+                'created_by_user_id' => $userId, 'created_at' => now(),
+            ]);
+            DB::table('wh_v13_i18_stock_in_states')->where('id', $state->id)->update([
+                'check_cycle' => $next, 'status' => 'PARTIAL',
+                'completed_by_user_id' => null, 'completed_at' => null, 'updated_at' => now(),
+            ]);
+        }, 5);
+        return $this->progress($poId, $warehouseId);
+    }
+
     public function completePo(string $poId, string $warehouseId, string $userId): array
     {
         return DB::transaction(function () use ($poId, $warehouseId, $userId): array {
@@ -348,7 +406,8 @@ final class WarehouseStockInV13I18Service
             if ($po->status !== 'stock_in_prepare' || !$state || $state->status !== 'READY' || $si->status !== 'draft' || $si->ledger_posting_id) {
                 $this->fail('PO hanya bisa Complete setelah Logistic Complete Stock In dan belum ada posting ledger.');
             }
-            [$totals, $first] = $this->recorded($poId);
+            // V5-I11-CYCLE-POST: never post archived previous-cycle receipts.
+            [$totals, $first] = $this->recorded($poId, (int) ($state->check_cycle ?? 1));
             $payload = [];
             foreach ($this->items((string) $si->id) as $id => $item) {
                 if (($totals[$id] ?? 0) !== $this->totalBase($item)) $this->fail('Jumlah diterima berubah. Ulangi pemeriksaan Logistic.');

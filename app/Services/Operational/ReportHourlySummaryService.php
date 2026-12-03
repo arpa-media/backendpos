@@ -265,6 +265,49 @@ class ReportHourlySummaryService
         return $this->fill24Hours($rows);
     }
 
+    /**
+     * ERP V5 I10: per-outlet current-hour totals from raw sales (one canonical
+     * business date). Uses the same exactSaleScope and hourSql as exactSalesSeries.
+     * Derived hour is grouped OUTSIDE the SQL expression (strict MySQL 1055 safe).
+     * No report_* table, warm-up or write is involved.
+     */
+    public function exactOutletCurrentHour(array $outletIds, string $businessDate, int $hour): array
+    {
+        $outletIds = $this->normalizeOutletIds($outletIds);
+        if ($outletIds === []) return [];
+
+        $hour = max(0, min(23, $hour));
+        $scope = $this->exactSaleScope($outletIds, $businessDate);
+        $hourSql = $this->hourSql('scope_sales.business_timezone');
+
+        $saleRows = DB::query()
+            ->fromSub($scope, 'scope_sales')
+            ->join('sales as s', 's.id', '=', 'scope_sales.sale_id')
+            ->selectRaw('scope_sales.outlet_id as outlet_id')
+            ->selectRaw("{$hourSql} as business_hour")
+            ->selectRaw('s.grand_total as grand_total');
+
+        return DB::query()
+            ->fromSub($saleRows, 'hourly_sales')
+            ->leftJoin('outlets as o', 'o.id', '=', 'hourly_sales.outlet_id')
+            ->where('hourly_sales.business_hour', $hour)
+            ->groupBy('hourly_sales.outlet_id', 'o.code', 'o.name')
+            ->orderByRaw('SUM(hourly_sales.grand_total) DESC')
+            ->selectRaw('hourly_sales.outlet_id as outlet_id')
+            ->selectRaw("COALESCE(o.code, '') as outlet_code")
+            ->selectRaw("COALESCE(o.name, '-') as outlet_name")
+            ->selectRaw('COUNT(*) as trx_count')
+            ->selectRaw('COALESCE(SUM(hourly_sales.grand_total), 0) as gross_amount_sales')
+            ->get()
+            ->map(fn ($row) => [
+                'outlet_id' => (string) ($row->outlet_id ?? ''),
+                'outlet_code' => (string) ($row->outlet_code ?? ''),
+                'outlet_name' => (string) ($row->outlet_name ?? '-'),
+                'trx_count' => (int) ($row->trx_count ?? 0),
+                'gross_amount_sales' => (int) round((float) ($row->gross_amount_sales ?? 0)),
+            ])->values()->all();
+    }
+
     public function liveOutletCurrentHour(array $outletIds, string $businessDate, int $hour): array
     {
         $outletIds = $this->normalizeOutletIds($outletIds);

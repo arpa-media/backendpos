@@ -28,6 +28,10 @@ final class FinanceSettlementService
             ->join('finance_journal_entries as j', 'j.id', '=', 'rp.journal_entry_id')
             ->where('r.status', 'POSTED')
             ->where('j.status', 'POSTED')
+            ->whereNotExists(function ($q): void {
+                $q->selectRaw('1')->from('finance_v11_i11_sales_recon_links as v11')
+                    ->whereColumn('v11.reconciliation_id','r.id')->whereColumn('v11.marking','a.marking');
+            })
             ->whereNull('rp.reversal_journal_id')
             ->where('a.effective_actual_amount', '>', 0.005)
             ->when($outletIds !== null, fn ($q) => empty($outletIds) ? $q->whereRaw('1=0') : $q->whereIn('r.outlet_id', $outletIds))
@@ -481,10 +485,16 @@ final class FinanceSettlementService
 
     private function assertSourceActive(object $source): void
     {
+        if (\Illuminate\Support\Facades\Schema::hasTable('finance_v11_i11_sales_recon_links')
+            && DB::table('finance_v11_i11_sales_recon_links')->where('reconciliation_id',$source->reconciliation_id)
+                ->where('marking',$source->marking)->exists()) {
+            throw new InvalidArgumentException('Source V11 I11 harus disettle melalui Bank Settlement V11, bukan legacy.');
+        }
         $journal = DB::table('finance_journal_entries')->where('id', $source->source_journal_entry_id)->first(['status','reversal_journal_id']);
         if (! $journal || $journal->status !== 'POSTED' || $journal->reversal_journal_id) throw new InvalidArgumentException('Source Reconciliation sudah direversal/tidak aktif dan tidak dapat disettle.');
         $reconciliation = DB::table('finance_reconciliations')->where('id', $source->reconciliation_id)->first(['status','posting_version']);
         if (! $reconciliation || $reconciliation->status !== 'POSTED' || (int) $reconciliation->posting_version !== (int) $source->posting_version) throw new InvalidArgumentException('Source Reconciliation bukan posting version aktif. Refresh daftar Settlement.');
+        app(FinancePosFreshnessC03::class)->assertById((string)$source->reconciliation_id,(string)$source->company_code,(string)$source->outlet_id,(string)$source->business_date);
     }
 
     private function assertAmounts(float $gross, float $bank, float $mdr, float $admin): void

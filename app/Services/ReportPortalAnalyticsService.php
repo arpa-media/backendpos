@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use App\Support\CanonicalPaymentC02;
+
 use App\Http\Resources\Api\V1\Sales\SaleDetailResource;
 use App\Services\CashierAlignedSaleScopeService;
 use App\Support\DeliveryNoTaxReadModel;
@@ -369,11 +371,14 @@ class ReportPortalAnalyticsService
     {
         $this->setScopeTimezone($scope);
         [$from, $to] = $this->resolveRange($params['date_from'] ?? null, $params['date_to'] ?? null);
-        $dashboard = $this->dashboard($scope, $params);
-        $metrics = $dashboard['metrics'] ?? [];
-        $byChannel = $dashboard['breakdowns']['by_channel'] ?? [];
-        $byPayment = $dashboard['breakdowns']['by_payment_method_snapshot'] ?? [];
-        $dailyRows = $this->dailySummaryRows($scope, $params, $from, $to);
+        // ERP-V5-I15: export must use the same exact PAID sale membership as Ledger.
+        // Do not read materialized/dashboard totals or rebuild report_sale_scope_cache here.
+        $exact = app(\App\Services\Reporting\ReportPortalExactSummaryV5I15::class)
+            ->build($scope, $from, $to);
+        $metrics = $exact['metrics'];
+        $byChannel = $exact['by_channel'];
+        $byPayment = $exact['by_payment'];
+        $dailyRows = $exact['daily_rows'];
 
         $csvRows = [];
         $csvRows[] = ['Summary'];
@@ -462,6 +467,9 @@ class ReportPortalAnalyticsService
         $csv = stream_get_contents($handle) ?: '';
         fclose($handle);
 
+        // ERP-V5-I15-EXCEL-BOM: UTF-8 BOM makes names readable in Microsoft Excel.
+        $csv = "\xEF\xBB\xBF" . $csv;
+
         return [
             'filename' => sprintf(
                 '%s-summary-%s-to-%s.csv',
@@ -502,7 +510,7 @@ class ReportPortalAnalyticsService
                 ->selectRaw('COALESCE(SUM(s.subtotal - s.discount_total),0) as net_sales')
                 ->selectRaw('COALESCE(SUM(s.tax_total),0) as tax')
                 ->selectRaw('COALESCE(SUM(s.rounding_total),0) as rounding')
-                ->selectRaw('COALESCE(SUM(s.paid_total - s.change_total),0) as total_collected')
+                ->selectRaw('COALESCE(SUM('.CanonicalPaymentC02::saleTotalSql().'),0) as total_collected')
                 ->selectRaw("COALESCE(SUM(CASE WHEN {$paymentBucketExpr} = 'tunai' THEN s.grand_total ELSE 0 END),0) as tunai")
                 ->selectRaw("COALESCE(SUM(CASE WHEN {$paymentBucketExpr} = 'qris_bca' THEN s.grand_total ELSE 0 END),0) as qris_bca")
                 ->selectRaw("COALESCE(SUM(CASE WHEN {$paymentBucketExpr} = 'edc_bca' THEN s.grand_total ELSE 0 END),0) as edc_bca")
@@ -842,6 +850,7 @@ class ReportPortalAnalyticsService
 
         return implode(' ', [
             'CASE',
+            "WHEN ".CanonicalPaymentC02::typeSql($paymentMethodTypeColumn, "''", $paymentMethodNameColumn)." = 'CASH' THEN 'tunai'",
             "WHEN {$haystack} LIKE '%gofood%' OR {$haystack} LIKE '%go food%' THEN 'gofood'",
             "WHEN {$haystack} LIKE '%grabfood%' OR {$haystack} LIKE '%grab food%' THEN 'grabfood'",
             "WHEN ({$haystack} LIKE '%qris%' OR {$haystack} LIKE '%qr%') AND {$haystack} LIKE '%bca%' THEN 'qris_bca'",
@@ -850,7 +859,6 @@ class ReportPortalAnalyticsService
             "WHEN ({$haystack} LIKE '%qris%' OR {$haystack} LIKE '%qr%') AND {$haystack} LIKE '%bri%' THEN 'qris_bri'",
             "WHEN {$haystack} LIKE '%edc%' AND {$haystack} LIKE '%bri%' THEN 'edc_bri'",
             "WHEN ({$haystack} LIKE '%tf%' OR {$haystack} LIKE '%transfer%') AND {$haystack} LIKE '%bri%' THEN 'tf_bri'",
-            "WHEN {$haystack} LIKE '%tunai%' OR {$haystack} LIKE '%cash%' THEN 'tunai'",
             "WHEN {$haystack} LIKE '%debit%' OR {$haystack} LIKE '%card%' OR {$haystack} LIKE '%credit%' OR {$haystack} LIKE '%kartu%' THEN 'debit_card'",
             "ELSE 'other'",
             'END',
@@ -947,7 +955,7 @@ class ReportPortalAnalyticsService
             ->whereIn('sp.sale_id', $saleIds)
             ->selectRaw('sp.sale_id')
             ->selectRaw("GROUP_CONCAT(DISTINCT NULLIF(TRIM(pm.name), '') ORDER BY pm.name SEPARATOR ', ') as payment_method_names")
-            ->selectRaw("GROUP_CONCAT(CONCAT(COALESCE(NULLIF(TRIM(pm.name), ''), NULLIF(TRIM(pay_s.payment_method_name), ''), 'Payment'), CASE WHEN COALESCE(sp.amount, 0) > 0 THEN CONCAT(' (', sp.amount, ')') ELSE '' END) ORDER BY sp.created_at, sp.id SEPARATOR ', ') as payment_method_display")
+            ->selectRaw("GROUP_CONCAT(CONCAT(COALESCE(NULLIF(TRIM(pm.name), ''), NULLIF(TRIM(pay_s.payment_method_name), ''), 'Payment'), CASE WHEN ".CanonicalPaymentC02::amountSql('pay_s')." > 0 THEN CONCAT(' (', ".CanonicalPaymentC02::amountSql('pay_s').", ')') ELSE '' END) ORDER BY sp.created_at, sp.id SEPARATOR ', ') as payment_method_display")
             ->groupBy('sp.sale_id')
             ->get()
             ->keyBy(fn ($row) => (string) ($row->sale_id ?? ''));
@@ -1022,8 +1030,8 @@ class ReportPortalAnalyticsService
             ->where('s.status', '=', 'PAID')
             ->when(! empty($outletIds), fn ($query) => $query->whereIn('s.outlet_id', $outletIds))
             ->selectRaw("COALESCE(NULLIF(TRIM(pm.name), ''), NULLIF(TRIM(s.payment_method_name), ''), '-') as payment_method_name")
-            ->selectRaw("COALESCE(NULLIF(TRIM(s.payment_method_type), ''), '') as payment_method_type")
-            ->selectRaw("CASE WHEN LOWER(TRIM(COALESCE(pm.name, ''))) IN ('cash', 'tunai') AND COALESCE(sp.amount, 0) > 0 THEN GREATEST(COALESCE(sp.amount, 0) - COALESCE(s.change_total, 0), 0) ELSE COALESCE(sp.amount, 0) END as gross_sales");
+            ->selectRaw(CanonicalPaymentC02::rowTypeSql().' as payment_method_type')
+            ->selectRaw(CanonicalPaymentC02::amountSql().' as gross_sales');
 
         $paymentRows = DB::query()
             ->fromSub($normalizedPaymentRows, 'payment_rows')
@@ -1045,7 +1053,7 @@ class ReportPortalAnalyticsService
                     ->whereColumn('sp_check.sale_id', 's.id');
             })
             ->selectRaw("COALESCE(NULLIF(TRIM(s.payment_method_name), ''), '-') as payment_method_name")
-            ->selectRaw("COALESCE(NULLIF(TRIM(s.payment_method_type), ''), '') as payment_method_type")
+            ->selectRaw(CanonicalPaymentC02::fallbackTypeSql().' as payment_method_type')
             ->selectRaw('COALESCE(s.grand_total, 0) as gross_sales');
 
         $fallbackRows = DB::query()
@@ -1083,7 +1091,7 @@ class ReportPortalAnalyticsService
             ->leftJoin('payment_methods as pm', 'pm.id', '=', 'sp.payment_method_id')
             ->selectRaw('sp.sale_id')
             ->selectRaw("GROUP_CONCAT(DISTINCT NULLIF(TRIM(pm.name), '') ORDER BY pm.name SEPARATOR ', ') as payment_method_names")
-            ->selectRaw("GROUP_CONCAT(CONCAT(COALESCE(NULLIF(TRIM(pm.name), ''), NULLIF(TRIM(s.payment_method_name), ''), 'Payment'), CASE WHEN COALESCE(sp.amount, 0) > 0 THEN CONCAT(' (', sp.amount, ')') ELSE '' END) ORDER BY sp.created_at, sp.id SEPARATOR ', ') as payment_method_display")
+            ->selectRaw("GROUP_CONCAT(CONCAT(COALESCE(NULLIF(TRIM(pm.name), ''), NULLIF(TRIM(s.payment_method_name), ''), 'Payment'), CASE WHEN ".CanonicalPaymentC02::amountSql('s')." > 0 THEN CONCAT(' (', ".CanonicalPaymentC02::amountSql('s').", ')') ELSE '' END) ORDER BY sp.created_at, sp.id SEPARATOR ', ') as payment_method_display")
             ->selectRaw('COUNT(*) as has_payment_rows')
             ->groupBy('sp.sale_id');
     }

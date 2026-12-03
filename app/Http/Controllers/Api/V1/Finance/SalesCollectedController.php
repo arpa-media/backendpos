@@ -652,10 +652,11 @@ class SalesCollectedController extends Controller
         }
 
         return DB::table('sale_payments as sp')
+            ->join('sales as s', 's.id', '=', 'sp.sale_id')
             ->leftJoin('payment_methods as pm', 'pm.id', '=', 'sp.payment_method_id')
             ->whereIn('sp.sale_id', $saleIds)
             ->selectRaw('sp.sale_id')
-            ->selectRaw("GROUP_CONCAT(CONCAT(COALESCE(NULLIF(TRIM(pm.name), ''), 'Payment'), CASE WHEN COALESCE(sp.amount, 0) > 0 THEN CONCAT(' (', sp.amount, ')') ELSE '' END) ORDER BY sp.created_at, sp.id SEPARATOR ', ') as payment_method_display")
+            ->selectRaw("GROUP_CONCAT(CONCAT(COALESCE(NULLIF(TRIM(pm.name), ''), 'Payment'), CASE WHEN ".\App\Support\CanonicalPaymentC02::amountSql()." > 0 THEN CONCAT(' (', ".\App\Support\CanonicalPaymentC02::amountSql().", ')') ELSE '' END) ORDER BY sp.created_at, sp.id SEPARATOR ', ') as payment_method_display")
             ->groupBy('sp.sale_id')
             ->pluck('payment_method_display', 'sale_id')
             ->mapWithKeys(fn ($value, $key) => [(string) $key => (string) $value])

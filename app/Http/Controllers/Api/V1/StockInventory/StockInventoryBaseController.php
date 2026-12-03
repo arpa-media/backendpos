@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1\StockInventory;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\Common\ApiResponse;
 use App\Support\OutletScope;
+use App\Support\Auth\UserAuthContextResolver;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -23,6 +24,29 @@ abstract class StockInventoryBaseController extends Controller
         }
 
         return $outletId;
+    }
+
+    /**
+     * Read-only combined PO/GR lists. An ALL request is allowed ONLY for users
+     * whose resolved auth context grants ALL. A missing header from a locked
+     * user is never interpreted as unlimited access (even with X-Skip-Outlet-Scope).
+     * Detail, upload and mutations continue to use outletId() strictly.
+     */
+    protected function listOutletId(Request $request): string|JsonResponse|null
+    {
+        $mode = OutletScope::mode($request);
+        if ($mode === 'ALL') {
+            return OutletScope::id($request); // null = all physical outlets
+        }
+
+        if ($mode === 'ONE') {
+            $ctx = app(UserAuthContextResolver::class)->resolve($request->user());
+            $assigned = trim((string) ($ctx['resolved_outlet_id'] ?? ''));
+            if ($assigned !== '') return $assigned;
+        }
+
+        return ApiResponse::error('Anda tidak memiliki akses ke outlet untuk daftar ini.',
+            'OUTLET_SCOPE_FORBIDDEN', 403);
     }
 
     /**

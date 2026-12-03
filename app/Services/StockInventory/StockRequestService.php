@@ -42,9 +42,8 @@ class StockRequestService
             ]);
         }
 
-        $recommended = collect($snapshot['items'] ?? [])
-            ->filter(fn (array $row) => (float) ($row['recommended_request_qty'] ?? 0) > 0)
-            ->values();
+        // ERP V5 I08: legacy draft-from-opname must never route OS to Warehouse.
+        $recommended = collect(StockOpnameMethodRouterV5I08::recommended($snapshot['items'] ?? [], 'WH'));
 
         if ($recommended->isEmpty()) {
             throw ValidationException::withMessages([
@@ -179,6 +178,10 @@ class StockRequestService
                         "items.$index.sku_id" => ['SKU tidak aktif atau tidak ditemukan.'],
                     ]);
                 }
+                // ERP V5 I08: a manually edited legacy Warehouse draft cannot add OS items.
+                if (StockOpnameMethodRouterV5I08::method($sku->method ?? 'WH') !== 'WH') {
+                    throw ValidationException::withMessages(["items.$index.sku_id" => ['SKU OS hanya untuk Outlet Shopping.']]);
+                }
                 $this->assertSource($source, $sourceType, "items.$index.supplier_source_id");
 
                 $existing = $existingMap->get($skuId);
@@ -247,6 +250,11 @@ class StockRequestService
             $items = $request->items()->with('supplierSource')->get();
             if ($items->isEmpty()) {
                 throw ValidationException::withMessages(['items' => ['Request Stock minimal memiliki satu bahan.']]);
+            }
+            // ERP V5 I08: method can change between draft creation and submit.
+            if (DB::table('stk_skus')->whereIn('id', $items->pluck('sku_id')->all())
+                ->where('method', 'OS')->exists()) {
+                throw ValidationException::withMessages(['items' => ['Draft memuat SKU OS; pindahkan ke Outlet Shopping.']]);
             }
 
             foreach ($items as $index => $item) {

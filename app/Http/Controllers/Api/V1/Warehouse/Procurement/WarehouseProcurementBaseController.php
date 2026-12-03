@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1\Warehouse\Procurement;
 
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\Common\ApiResponse;
+use App\Services\Security\ErpFixV1I10MatrixAuthority;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -19,17 +20,15 @@ abstract class WarehouseProcurementBaseController extends Controller
     {
         $user = $request->user();
         if (! $user) return false;
-        $user->loadMissing('accessAssignment.role');
-        $role = strtoupper(trim((string)($user->accessAssignment?->role?->code ?? '')));
-        return $role === 'ADMIN' || $user->hasAnyRole(['admin','administrator','superadmin','super-admin']) || $user->can('warehouse.procurement.purchase.override');
+        return app(ErpFixV1I10MatrixAuthority::class)
+            ->hasMatrixPermission($user, 'warehouse.procurement.purchase.override');
     }
 
     protected function canOverrideKeeper(Request $request): bool
     {
         $user = $request->user();
         if (! $user) return false;
-        $user->loadMissing('accessAssignment.role');
-        $role = strtoupper(trim((string)($user->accessAssignment?->role?->code ?? '')));
-        return $role === 'ADMIN' || $user->hasAnyRole(['admin','administrator','superadmin','super-admin']) || $user->can('warehouse.stock_in.keeper.override');
+        return app(ErpFixV1I10MatrixAuthority::class)
+            ->hasMatrixPermission($user, 'warehouse.stock_in.keeper.override');
     }
 }

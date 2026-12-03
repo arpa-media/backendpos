@@ -109,7 +109,11 @@ class IngredientRecipeBulkService
             }
 
             try {
-                $result = DB::transaction(fn () => $callback($recipe));
+                // Re-read under row lock: reject concurrent publish/clone using stale models.
+                $result = DB::transaction(function () use ($id, $callback): array {
+                    $current = IngredientRecipe::query()->lockForUpdate()->findOrFail($id);
+                    return $callback($current);
+                });
                 $outcome = (string) ($result['outcome'] ?? 'succeeded');
                 if ($outcome === 'skipped') {
                     $summary['skipped']++;

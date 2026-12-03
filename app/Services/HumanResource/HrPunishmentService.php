@@ -38,6 +38,11 @@ class HrPunishmentService
     public function references(Request $request): array
     {
         $outlets = $this->scope->options($request);
+        // ERP-V4 I07: initial filter options should NOT join every employee,
+        // squad and SP status. The legacy endpoint (without mode) stays intact.
+        if ($request->query('mode') === 'outlets') {
+            return ['outlets' => $outlets, 'employees' => [], 'rules' => [], 'validity_rules' => []];
+        }
         $allowed = collect($outlets)->pluck('id')->all();
         if ($allowed === []) return ['outlets'=>[],'employees'=>[],'rules'=>$this->rules(),'validity_rules'=>$this->spValidity->rules()];
 
@@ -94,8 +99,8 @@ class HrPunishmentService
             ->when($filters['violation_type'] ?? null, fn($q,$v)=>$q->where('v.violation_type',$v))
             ->when($filters['outlet_id'] ?? null, fn($q,$v)=>$q->where('v.outlet_id',$v))
             ->when($filters['employee_id'] ?? null, fn($q,$v)=>$q->where('v.employee_id',$v))
-            ->when($filters['from'] ?? null, fn($q,$v)=>$q->whereDate('v.violation_date','>=',$v))
-            ->when($filters['to'] ?? null, fn($q,$v)=>$q->whereDate('v.violation_date','<=',$v))
+            ->when($filters['from'] ?? null, fn($q,$v)=>$q->where('v.violation_date','>=',$v))
+            ->when($filters['to'] ?? null, fn($q,$v)=>$q->where('v.violation_date','<=',$v))
             ->when($filters['search'] ?? null, function($q,$v){ $needle='%'.trim($v).'%'; $q->where(function($x)use($needle){$x->where('e.full_name','like',$needle)->orWhere('e.nisj','like',$needle)->orWhere('v.title','like',$needle);}); })
             ->select(['v.*','e.full_name','e.nisj','o.name as outlet_name']);
         return $this->page($query,$filters,['violation_date','full_name','violation_type','status','late_minutes'],'violation_date','desc');
@@ -201,9 +206,10 @@ class HrPunishmentService
         return DB::transaction(function() use($rec,$data,$actor) {
             $locked = HrViolationRecommendation::query()->whereKey($rec->id)->lockForUpdate()->firstOrFail();
             if ($locked->status !== 'pending') throw ValidationException::withMessages(['recommendation'=>['Rekomendasi sudah diproses.']]);
-            $letter = $this->createWarningLetterCore((string)$locked->employee_id, (int)$locked->recommended_sp_level, [
+            $letter = $this->createWarningLetterCore((string)$locked->employee_id, (int)($data['sp_level'] ?? $locked->recommended_sp_level), [
                 'issue_date'=>$data['issue_date'],'effective_date'=>$data['effective_date'],'reason'=>$data['reason'] ?? $locked->reason,
                 'recommendation_id'=>$locked->id,'outlet_id'=>$locked->outlet_id,
+                'sp_level'=>$data['sp_level'] ?? $locked->recommended_sp_level,
                 'company_code'=>$data['company_code'] ?? null,'template_key'=>$data['template_key'] ?? null,
             ], $actor);
             $locked->update(['status'=>'converted','warning_letter_id'=>$letter->id,'acted_by_user_id'=>$actor?->id,'acted_at'=>now(),'action_note'=>'Dikonversi menjadi '.$letter->letter_no]);
@@ -251,9 +257,10 @@ class HrPunishmentService
         $employee = Employee::query()->findOrFail($data['employee_id']);
         $outletId = $data['outlet_id'] ?? $this->primaryOutletId($employee->id);
         if (!$outletId || !$this->scope->isOutletAllowed($request,(string)$outletId)) throw ValidationException::withMessages(['outlet_id'=>['Outlet berada di luar scope user.']]);
-        $effectiveForSequence = $data['effective_date'] ?? $data['issue_date'] ?? now('Asia/Jakarta')->toDateString();
-        $current = $this->currentSpLevel((string)$employee->id, $effectiveForSequence);
-        $level = isset($data['sp_level']) ? (int)$data['sp_level'] : $current+1;
+        $issueForSuggestion = $data['issue_date'] ?? now('Asia/Jakarta')->toDateString();
+        $current = $this->currentSpLevel((string)$employee->id, $issueForSuggestion);
+        // I08: rekomendasi urutan hanya nilai awal UI, bukan syarat wajib pembuatan SP.
+        $level = isset($data['sp_level']) ? (int)$data['sp_level'] : min(3, $current + 1);
         return $this->warningLetterPayload($this->createWarningLetterCore((string)$employee->id,$level,array_merge($data,['outlet_id'=>$outletId]),$actor));
     }
 
@@ -276,9 +283,11 @@ class HrPunishmentService
         return DB::transaction(function() use($row,$actor,$note) {
             $locked = HrWarningLetter::query()->whereKey($row->id)->lockForUpdate()->firstOrFail();
             if ($locked->status !== 'submitted') throw ValidationException::withMessages(['warning_letter'=>['SP harus submitted sebelum approve.']]);
-            $sequenceDate = $locked->effective_date?->toDateString() ?: ($locked->issue_date?->toDateString() ?: now('Asia/Jakarta')->toDateString());
-            $current = $this->currentSpLevel((string) $locked->employee_id, $sequenceDate);
-            if ((int)$locked->sp_level !== $current+1) throw ValidationException::withMessages(['sp_level'=>['Urutan SP tidak valid berdasarkan validity aktif. Level berikutnya seharusnya SP-'.($current+1).'.']]);
+            // I08: HR boleh langsung memilih SP1, SP2 atau SP3; validasi urutan tidak boleh
+            // mencegah approval. Rule status, outlet dan approval tetap berlaku.
+            if (!in_array((int) $locked->sp_level, [1, 2, 3], true)) {
+                throw ValidationException::withMessages(['sp_level'=>['Level SP harus SP1, SP2 atau SP3.']]);
+            }
             $locked->update(['status'=>'approved','approved_by_user_id'=>$actor?->id,'approved_at'=>now(),'decision_note'=>$note]);
             HrWarningLetterApproval::query()->where('warning_letter_id',$locked->id)->where('step_number',1)->update([
                 'status'=>'approved','approver_user_id'=>$actor?->id,'decided_at'=>now(),'note'=>$note,
@@ -325,10 +334,7 @@ class HrPunishmentService
     private function createWarningLetterCore(string $employeeId, int $level, array $data, ?User $actor): HrWarningLetter
     {
         if ($level < 1 || $level > 3) throw ValidationException::withMessages(['sp_level'=>['SP hanya tersedia dari level 1 sampai 3.']]);
-        $issueForSequence = $data['issue_date'] ?? now('Asia/Jakarta')->toDateString();
-        $effectiveForSequence = $data['effective_date'] ?? $issueForSequence;
-        $current = $this->currentSpLevel($employeeId, $effectiveForSequence);
-        if ($level !== $current+1) throw ValidationException::withMessages(['sp_level'=>['Level SP berikutnya berdasarkan validity aktif harus SP-'.($current+1).'.']]);
+        // I08: level ditetapkan HR secara eksplisit, tidak diwajibkan berurutan.
         if (HrWarningLetter::query()->where('employee_id',$employeeId)->whereIn('status',['draft','submitted'])->exists()) {
             throw ValidationException::withMessages(['employee_id'=>['Masih ada draft/submitted SP yang belum diselesaikan untuk employee ini.']]);
         }
@@ -339,8 +345,11 @@ class HrPunishmentService
         $outlet = $outletId ? DB::table('outlets')->where('id',$outletId)->first() : null;
         $assignment = Assignment::query()->where('employee_id',$employeeId)->where('is_primary',true)->orderByDesc('start_date')->first();
         $contract = HrContract::query()->where('employee_id',$employeeId)->whereNotIn('status',['terminated','cancelled'])->orderByDesc('start_date')->first();
-        $issue = $data['issue_date'] ?? now()->toDateString();
-        $effective = $data['effective_date'] ?? $issue;
+        $issue = $data['issue_date'] ?? now('Asia/Jakarta')->toDateString();
+        // I08: masa berlaku mulai tanggal surat dibuat. Tanggal efektif yang dikirim
+        // klien lama tidak dapat menggeser masa berlaku surat baru.
+        $effective = $issue;
+        $spValidityPeriod = HrWarningLetterValidityFormatter::describe($this->spValidity->validityWindow($issue, $level));
         $reason = trim((string)($data['reason'] ?? ''));
 
         $companyCode = $this->branding->resolveCompanyCode($data['company_code'] ?? null, $outletId);
@@ -369,6 +378,10 @@ class HrPunishmentService
             'current_outlet_name'=>$outlet?->name ?: '-',
             'current_outlet_address'=>$outlet?->address ?: '-',
             'sp_level'=>$level,
+            'sp_validity_days'=>$spValidityPeriod['days'],
+            'sp_validity_period'=>$spValidityPeriod['period'],
+            'sp_validity_start'=>$spValidityPeriod['start'],
+            'sp_validity_end'=>$spValidityPeriod['end'],
             'reason'=>$reason ?: '-',
             'issue_date'=>Carbon::parse($issue)->locale('id')->translatedFormat('d F Y'),
             'effective_date'=>Carbon::parse($effective)->locale('id')->translatedFormat('d F Y'),
@@ -385,6 +398,9 @@ class HrPunishmentService
         ];
         $title = $this->catalog->render((string)$template->title_template, $values);
         $body = $this->catalog->render((string)$template->body_template, $values);
+        // Legacy template tersimpan di database mungkin masih memakai garis kosong.
+        // Ubah hanya kalimat masa berlaku canonical, jangan menimpa template custom.
+        $body = HrWarningLetterValidityFormatter::fillLegacySentence($body, $spValidityPeriod);
         $letterNo = $this->numbers->allocate('SP', $companyCode, $issue);
 
         return HrWarningLetter::query()->create([

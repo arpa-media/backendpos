@@ -1,0 +1,30 @@
+{
+  "contract": "ERP-PD-FLOW-V2-I07-HF04-HF03",
+  "workbook_sha256": "9825476fde1c4821ef78f8daa90a0e6798eeb51e7b978e68041080f2b0d4fd04",
+  "company": "APB",
+  "baseline_name_source": "hierarchy",
+  "companies": {
+    "BKJB": {
+      "190": { "code": "1050301" },
+      "191": { "code": "1050302" },
+      "192": { "code": "1050303" }
+    },
+    "MDMF": {
+      "150": { "code": "1050301" },
+      "151": { "code": "1050302" },
+      "152": { "code": "1050303" }
+    },
+    "APB": {
+      "100": { "code": "1050301" },
+      "101": { "code": "1050302" },
+      "102": { "code": "1050303" }
+    }
+  },
+  "apb_name_overrides": {
+    "58": { "code": "10402", "source": "mirror", "expected_name": "Settlement Digital", "approval": "PENDING_PARENT_REVIEW" },
+    "59": { "code": "1040201", "source": "mirror", "expected_name": "Settlement QRIS", "approval": "PENDING_QRIS_REVIEW" },
+    "60": { "code": "1040202", "source": "mirror", "expected_name": "Settlement GoPay", "approval": "CONFIRMED_BY_USER" },
+    "61": { "code": "1040203", "source": "mirror", "expected_name": "Settlement ShopeePay", "approval": "CONFIRMED_BY_USER" },
+    "62": { "code": "1040204", "source": "mirror", "expected_name": "Settlement GrabPay", "approval": "CONFIRMED_BY_USER" }
+  }
+}

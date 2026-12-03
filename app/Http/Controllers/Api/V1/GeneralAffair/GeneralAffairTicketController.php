@@ -211,6 +211,16 @@ class GeneralAffairTicketController extends Controller
         ]);
 
         $query = Ticket::query()->with('attachments');
+        // GA I13: when invoked by the scoped gateway, return only requests
+        // created from this exact originating PT + Chamber (never legacy cross-context requests).
+        $origin = $request->attributes->get('ga_i13_origin');
+        if ($requesterMode && is_array($origin)) {
+            $query->whereIn('id', DB::table('ga_i13_request_origins')->select('request_id')
+                ->where('kind', $origin['kind'])->where('company_code', $origin['company'])
+                ->where('chamber_code', $origin['chamber'])
+                ->where('created_by_user_id', $origin['user_id'])
+                ->whereIn('outlet_id', $origin['outlet_ids']));
+        }
         if ($requesterMode) {
             $query->where('requester_user_id', (string) $request->user()->id);
         }

@@ -1,0 +1,28 @@
+{
+  "patch_id": "ERP-FIX-V1-I05-COA-PAYMENT-PIVOT",
+  "status": "installed",
+  "installed_at": "2026-11-18T03:40:49.773Z",
+  "modified_files": [
+    {
+      "path": "app/Http/Controllers/Api/V1/Finance/I09CompanyCoaMappingController.php",
+      "before_sha256": "4e4e52c52edfd0e3033b76a21740db227e1872235e6a6ed2bc4fa31b647ccf6f",
+      "after_sha256": "6779c342939eddadb9dbe72b27c71a3cacc0a140e0ceb2410cceb1afe1570d2b"
+    },
+    {
+      "path": "app/Services/ErpV11/I09CompanyCoaMappingService.php",
+      "before_sha256": "1f3c9f0c9c2a3053693318d092483694a36529cff6fde7a38341f21d35fd451d",
+      "after_sha256": "1775ab5f560cb74751e182b24a0eb573782a00dd0908b88c121f42d2eacf55a9"
+    },
+    {
+      "path": "app/Console/Commands/ErpV11I09MappingAuditCommand.php",
+      "before_sha256": "683c1c683f65ab5fc7ed5ec1911c34730ece367669898bb11b863858067769bb",
+      "after_sha256": "5150f85ee9795bfe0c4a6f793454d1a815d312db7fb5fe7b4f40a0bfa3d02cf2"
+    }
+  ],
+  "new_files": [
+    {
+      "path": "app/Services/ErpV11/I05OutletPaymentScope.php",
+      "sha256": "7091177e5c60b74c4ada3e5c690c96072973e21cd864be741944db466910025b"
+    }
+  ]
+}

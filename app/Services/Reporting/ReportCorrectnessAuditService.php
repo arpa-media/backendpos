@@ -2,6 +2,8 @@
 
 namespace App\Services\Reporting;
 
+use App\Support\CanonicalPaymentC02;
+
 use App\Services\ReportDailySummaryService;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
@@ -253,11 +255,11 @@ class ReportCorrectnessAuditService
             ->whereNull('s.deleted_at')->where('s.status', 'PAID')
             ->selectRaw('scope_sales.outlet_id, scope_sales.business_timezone')
             ->selectRaw("COALESCE(NULLIF(TRIM(pm.name),''),NULLIF(TRIM(s.payment_method_name),''),'-') as payment_method_name")
-            ->selectRaw("COALESCE(NULLIF(TRIM(pm.type),''),NULLIF(TRIM(s.payment_method_type),''),'') as payment_method_type")
+            ->selectRaw(CanonicalPaymentC02::rowTypeSql().' as payment_method_type')
             ->selectRaw('1 as trx_count')
             ->selectRaw('CASE WHEN COALESCE(scope_sales.marking,0)=1 THEN 1 ELSE 0 END as marked_trx_count')
-            ->selectRaw("CASE WHEN LOWER(TRIM(COALESCE(pm.name,''))) IN ('cash','tunai') AND COALESCE(sp.amount,0)>0 THEN GREATEST(COALESCE(sp.amount,0)-COALESCE(s.change_total,0),0) ELSE COALESCE(sp.amount,0) END as gross_sales")
-            ->selectRaw("CASE WHEN COALESCE(scope_sales.marking,0)=1 THEN (CASE WHEN LOWER(TRIM(COALESCE(pm.name,''))) IN ('cash','tunai') AND COALESCE(sp.amount,0)>0 THEN GREATEST(COALESCE(sp.amount,0)-COALESCE(s.change_total,0),0) ELSE COALESCE(sp.amount,0) END) ELSE 0 END as marked_gross_sales");
+            ->selectRaw(CanonicalPaymentC02::amountSql().' as gross_sales')
+            ->selectRaw('CASE WHEN COALESCE(scope_sales.marking, 0) = 1 THEN '.CanonicalPaymentC02::amountSql().' ELSE 0 END as marked_gross_sales');
 
         $fallback = DB::query()->fromSub($scope, 'scope_sales')
             ->join('sales as s', 's.id', '=', 'scope_sales.sale_id')
@@ -267,7 +269,7 @@ class ReportCorrectnessAuditService
             })
             ->selectRaw('scope_sales.outlet_id, scope_sales.business_timezone')
             ->selectRaw("COALESCE(NULLIF(TRIM(s.payment_method_name),''),'-') as payment_method_name")
-            ->selectRaw("COALESCE(NULLIF(TRIM(s.payment_method_type),''),'') as payment_method_type")
+            ->selectRaw(CanonicalPaymentC02::fallbackTypeSql().' as payment_method_type')
             ->selectRaw('1 as trx_count')
             ->selectRaw('CASE WHEN COALESCE(scope_sales.marking,0)=1 THEN 1 ELSE 0 END as marked_trx_count')
             ->selectRaw('COALESCE(s.grand_total,0) as gross_sales')

@@ -14,6 +14,7 @@ use App\Models\AccessUserType;
 use App\Models\Outlet;
 use App\Models\PosProvisionControl;
 use App\Models\User;
+use App\Models\UserAccessAssignment;
 use App\Services\UserManagementService;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Http\Request;
@@ -26,6 +27,8 @@ use Spatie\Permission\Models\Role as SpatieRole;
 
 class UserManagementController extends Controller
 {
+    private ?bool $umI03HasOutletPinColumn = null;
+
     public function __construct(private readonly UserManagementService $userManagement)
     {
     }
@@ -70,18 +73,13 @@ class UserManagementController extends Controller
         $accessRoleId = trim((string) $request->string('access_role_id', ''));
         $accessLevelId = trim((string) $request->string('access_level_id', ''));
 
-        $usersQuery = User::query()->with([
-            'employee.assignment.outlet',
-            'outlet',
-            'roles',
-            'accessAssignment.role.userType',
-            'accessAssignment.level',
-            'reportOutletAssignments.outlet',
-        ]);
+        // ERP-UM-V1-I03: Eager-load only once, after any missing access assignments are provisioned.
+        $usersQuery = User::query();
 
         // HR Iteration 09: akun yang dihapus dari Data Squad tidak ditampilkan
         // sebagai login user aktif, tetapi row users tetap disimpan untuk FK audit.
-        if (Schema::hasColumn('users', 'hr_retired_at')) {
+        $hasHrRetiredAtColumn = Schema::hasColumn('users', 'hr_retired_at');
+        if ($hasHrRetiredAtColumn) {
             $usersQuery->whereNull('users.hr_retired_at');
         }
 
@@ -121,13 +119,26 @@ class UserManagementController extends Controller
             });
         }
 
-        $paginator = $usersQuery->orderBy('name')->paginate($perPage, ['*'], 'page', $page);
+        // Stable pagination when multiple users share the same name.
+        $paginator = $usersQuery->orderBy('name')->orderBy('users.id')->paginate($perPage, ['*'], 'page', $page);
 
         /** @var EloquentCollection<int, User> $users */
         $users = new EloquentCollection($paginator->items());
-        $users->each(function (User $user): void {
-            $this->userManagement->ensureAccessAssignment($user);
-        });
+        // Original code issued one assignment lookup per user, then repeated eager-loading.
+        // Check assignment IDs for the current page in a single read; only provision missing rows.
+        if ($users->isNotEmpty()) {
+            $assignedUserIds = UserAccessAssignment::query()
+                ->whereIn('user_id', $users->modelKeys())
+                ->pluck('user_id')
+                ->map(fn ($id) => (string) $id)
+                ->all();
+            $alreadyAssigned = array_fill_keys($assignedUserIds, true);
+            foreach ($users as $user) {
+                if (! isset($alreadyAssigned[(string) $user->id])) {
+                    $this->userManagement->ensureAccessAssignment($user);
+                }
+            }
+        }
         $users->load([
             'employee.assignment.outlet',
             'outlet',
@@ -142,10 +153,12 @@ class UserManagementController extends Controller
         $masters = $includeCatalog ? $this->buildMasters() : null;
         $matrix = $includeCatalog ? $this->buildMatrix() : null;
 
-        $provisionControlRows = PosProvisionControl::query()
-            ->whereIn('user_id', $users->pluck('id')->all())
-            ->get(['user_id', 'outlet_id', 'allow_provision', 'notes', 'updated_at'])
-            ->groupBy(fn (PosProvisionControl $row) => (string) $row->user_id);
+        $provisionControlRows = $users->isEmpty()
+            ? collect()
+            : PosProvisionControl::query()
+                ->whereIn('user_id', $users->pluck('id')->all())
+                ->get(['user_id', 'outlet_id', 'allow_provision', 'notes', 'updated_at'])
+                ->groupBy(fn (PosProvisionControl $row) => (string) $row->user_id);
 
         $payloadUsers = $users->map(function (User $user) use ($provisionControlRows) {
             $employee = $user->employee;
@@ -236,7 +249,7 @@ class UserManagementController extends Controller
             'users_loaded' => true,
             'summary' => $includeCatalog
                 ? $this->overviewSummary($masters, $matrix, User::query()
-                    ->when(Schema::hasColumn('users', 'hr_retired_at'), fn ($query) => $query->whereNull('users.hr_retired_at'))
+                    ->when($hasHrRetiredAtColumn, fn ($query) => $query->whereNull('users.hr_retired_at'))
                     ->count())
                 : ['users' => $paginator->total()],
             'pagination' => [
@@ -1050,7 +1063,7 @@ class UserManagementController extends Controller
     private function outletDeleteBillPin(?Outlet $outlet): string
     {
         $raw = '0341';
-        if ($outlet && Schema::hasColumn('outlets', 'pos_delete_bill_pin')) {
+        if ($outlet && ($this->umI03HasOutletPinColumn ??= Schema::hasColumn('outlets', 'pos_delete_bill_pin'))) {
             $raw = (string) ($outlet->pos_delete_bill_pin ?: '0341');
         }
 

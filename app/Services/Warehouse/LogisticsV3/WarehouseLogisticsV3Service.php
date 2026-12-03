@@ -110,7 +110,8 @@ class WarehouseLogisticsV3Service
             $completedFrom = $today->copy()->utc();
             $completedUntil = $today->copy()->addDay()->utc();
             $query->where(function ($status) use ($completedFrom, $completedUntil): void {
-                $status->whereIn('p.status', ['queued','preparing'])
+                // V5-I12-LIST: Ready documents are actionable and must not disappear from the queue.
+                $status->whereIn('p.status', ['queued','preparing','ready'])
                     ->orWhere(function ($completed) use ($completedFrom, $completedUntil): void {
                         $completed->where('p.status', 'completed')
                             ->where('p.updated_at', '>=', $completedFrom)
@@ -119,7 +120,8 @@ class WarehouseLogisticsV3Service
             });
         }
         $paginator = $query
-            ->orderByRaw("CASE WHEN p.status='queued' THEN 0 WHEN p.status='preparing' THEN 1 WHEN p.status='completed' THEN 2 ELSE 3 END")
+            // V5-I12-ORDER: Ready is shown first for physical dispatch.
+            ->orderByRaw("CASE WHEN p.status='ready' THEN 0 WHEN p.status='queued' THEN 1 WHEN p.status='preparing' THEN 2 WHEN p.status='completed' THEN 3 ELSE 4 END")
             ->orderByRaw('COALESCE(source_request.request_date, DATE(p.created_at)) ASC')
             ->orderBy('p.created_at')
             ->paginate((int) ($filters['per_page'] ?? 50));
@@ -163,6 +165,8 @@ class WarehouseLogisticsV3Service
                     'requested_qty_base'=>round((float)$i->requested_qty_base,4),'approved_qty_uom'=>round((float)$i->approved_qty_uom,4),
                     'approved_qty_base'=>round((float)$i->approved_qty_base,4),'sent_qty_uom'=>round($this->baseToUom($sentBase,(float)$i->approved_qty_base,(float)$i->approved_qty_uom),4),
                     'sent_qty_base'=>$sentBase,'warehouse_on_hand_qty'=>round($available,4),'status'=>(string)$i->status,'notes'=>$i->notes,
+                    // V5-I12-DETAIL: separate physical readiness from dispatched quantities.
+                    'checker_ready'=>!empty($i->checker_ready_at),'checker_ready_at'=>$i->checker_ready_at,
                 ];
             })->values()->all();
         return [
@@ -175,6 +179,53 @@ class WarehouseLogisticsV3Service
             'delivery_order'=>$do ? ['id'=>(string)$do->id,'delivery_number'=>(string)$do->delivery_number,'status'=>(string)$do->status] : null,
             'timeline'=>$this->events('prepare_request',(string)$p->id),
         ];
+    }
+
+    /** V5-I12-READY: readiness is per approved prepare item (one document destination), not per SKU globally. */
+    public function setItemReady(string $warehouseId, string $prepareId, string $itemId, bool $ready, string $userId): array
+    {
+        DB::transaction(function () use ($warehouseId, $prepareId, $itemId, $ready, $userId): void {
+            // Parent lock serializes ready toggles with Generate DO and avoids stale aggregate status.
+            $prepare = DB::table('wh_v3_logistics_prepare_requests')
+                ->where('warehouse_id', $warehouseId)->where('id', $prepareId)->lockForUpdate()->first();
+            if (! $prepare) abort(404);
+            if (! in_array((string) $prepare->status, ['queued','preparing','ready'], true)) {
+                throw ValidationException::withMessages(['status'=>['Checker Prepare sudah diproses dan tidak dapat ditandai Ready.']]);
+            }
+            $items = DB::table('wh_v3_logistics_prepare_items')
+                ->where('prepare_request_id', $prepareId)->lockForUpdate()->get(['id','approved_qty_base','checker_ready_at']);
+            $selected = $items->first(fn ($row) => (string) $row->id === $itemId);
+            if (! $selected) abort(404);
+            $sentByItem = DB::table('wh_v3_delivery_order_items as di')
+                ->join('wh_v3_delivery_orders as d','d.id','=','di.delivery_order_id')
+                ->where('d.prepare_request_id',$prepareId)->groupBy('di.prepare_item_id')
+                ->selectRaw('di.prepare_item_id, COALESCE(SUM(di.sent_qty_base),0) as sent_qty_base')
+                ->pluck('sent_qty_base','prepare_item_id');
+            $outstanding = max(0, (float) $selected->approved_qty_base - (float) $sentByItem->get($itemId, 0));
+            if ($outstanding <= 0.0001) {
+                throw ValidationException::withMessages(['items'=>['Item sudah terkirim atau tidak memiliki qty approved yang tersisa.']]);
+            }
+            $wasReady = $selected->checker_ready_at !== null;
+            if ($wasReady === $ready) return; // Idempotent retries must not duplicate audit events.
+            DB::table('wh_v3_logistics_prepare_items')->where('id', $itemId)->update([
+                'checker_ready_at'=>$ready ? now() : null,
+                'checker_ready_by_user_id'=>$ready ? $userId : null,
+                'updated_at'=>now(),
+            ]);
+            $pending = $items->filter(fn ($row) => (float) $row->approved_qty_base - (float) $sentByItem->get((string) $row->id,0) > 0.0001);
+            $hasOutstanding = $pending->isNotEmpty();
+            $allReady = $hasOutstanding && $pending->every(fn ($row) => (string) $row->id === $itemId
+                ? $ready : $row->checker_ready_at !== null);
+            $hasDelivery = DB::table('wh_v3_delivery_orders')->where('prepare_request_id',$prepareId)->exists();
+            $nextStatus = CheckerReadyDecisionV5I12::status((string) $prepare->status, $hasOutstanding, $allReady, $hasDelivery);
+            if ($nextStatus !== (string) $prepare->status) {
+                DB::table('wh_v3_logistics_prepare_requests')->where('id',$prepareId)->update(['status'=>$nextStatus,'updated_at'=>now()]);
+            }
+            $this->event('prepare_request',$prepareId,$ready ? 'checker_item_ready' : 'checker_item_unready',
+                (string) $prepare->status,$nextStatus,$ready ? 'Item Checker Prepare ditandai Ready.' : 'Ready item Checker Prepare dibatalkan.',
+                $userId,['prepare_item_id'=>$itemId,'destination_type'=>$prepare->destination_type,'destination_id'=>$prepare->destination_id]);
+        }, 5);
+        return $this->prepareDetail($warehouseId, $prepareId);
     }
 
     public function generateDeliveryOrder(string $warehouseId, string $prepareId, array $payload, string $userId): array
@@ -193,7 +244,8 @@ class WarehouseLogisticsV3Service
                     ->where('dispatch_request_key',$requestKey)->first();
                 if ($matched) return (string) $matched->id;
             }
-            if (! in_array((string)$prepare->status,['queued','preparing'],true)) {
+            // V5-I12-DO: Queue remains directly dispatchable, Ready is dispatchable too.
+            if (! in_array((string)$prepare->status,['queued','preparing','ready'],true)) {
                 throw ValidationException::withMessages(['status'=>['Checker Prepare sudah diproses atau tidak lagi dapat dibuatkan Delivery Order.']]);
             }
             $this->assertWarehouseUser((string)$payload['sender_user_id'],$warehouseId);
@@ -300,6 +352,9 @@ class WarehouseLogisticsV3Service
                 ]);
             }
             if ($positive === 0) throw ValidationException::withMessages(['items'=>['Minimal satu item harus memiliki Qty Dikirim lebih besar dari nol.']]);
+            // V5-I12-RESET: re-check physical readiness before subsequent partial DO; audit events remain.
+            DB::table('wh_v3_logistics_prepare_items')->where('prepare_request_id',$prepareId)
+                ->whereNotNull('checker_ready_at')->update(['checker_ready_at'=>null,'checker_ready_by_user_id'=>null,'updated_at'=>now()]);
             foreach ($dispatchBySku as $skuId => $qtyBase) $this->assertAvailableForDispatch($warehouseId, $skuId, $qtyBase);
 
             // Iteration 07: bootstrap GR audit row before stock posting so legacy valuation/reset consumers keep the same reference contract.
@@ -505,6 +560,8 @@ class WarehouseLogisticsV3Service
             'estimated_delivery_date'=>$d->estimated_delivery_date,'estimated_delivery_time'=>$d->estimated_delivery_time,'sender'=>['name'=>$d->sender_name,'nisj'=>$d->sender_nisj],
             'status'=>(string)$d->status,'minimum_receipt_date'=>$this->minimumReceiptDate($d),'maximum_receipt_date'=>now('Asia/Jakarta')->toDateString(),'items'=>$this->deliveryItems($deliveryId),'goods_receipt'=>$g?[
                 'id'=>(string)$g->id,'goods_receipt_number'=>(string)$g->goods_receipt_number,'status'=>(string)$g->status,'receipt_date'=>$g->receipt_date,'received_at'=>$g->received_at,
+                // V5-I13-OUTLET: route restarted Stock Request to final receiving, never partial batches.
+                'v5_i13_receive_cycle'=>($g->v5_i13_receive_cycle ?? 0),
                 'receiver_name'=>$g->receiver_name_snapshot,'items'=>$this->goodsReceiptItems((string)$g->id),
             ]:null,
         ];
@@ -689,9 +746,13 @@ class WarehouseLogisticsV3Service
     private function postDestinationInventory(object $g,$items,string $postingId,string $userId):void
     {
         if($g->destination_type!=='outlet')return;
+        // V5-I13-MOVEMENT: a reopened GR uses a fresh ULID per item cycle; legacy cycle keeps item id.
+        $hasRecheckLine = Schema::hasColumn('wh_v3_goods_receipt_items', 'v5_i13_movement_line_id');
         foreach($items as $item){
             $qty=round((float)$item->received_qty_base,4);if($qty<=0)continue;
-            if(InventoryMovement::query()->where('movement_type','goods_receipt')->where('reference_type','wh_v3_goods_receipt')->where('reference_line_id',$item->id)->exists())continue;
+            $movementLineId = $hasRecheckLine && !empty($item->v5_i13_movement_line_id)
+                ? (string)$item->v5_i13_movement_line_id : (string)$item->id;
+            if(InventoryMovement::query()->where('movement_type','goods_receipt')->where('reference_type','wh_v3_goods_receipt')->where('reference_line_id',$movementLineId)->exists())continue;
             $costRow=DB::table('wh_ledger_entries')->where('posting_id',$postingId)->where('line_key','like','DOITEM-'.$item->delivery_order_item_id.'-%')->selectRaw('COALESCE(SUM(total_cost),0) total_cost,COALESCE(SUM(quantity_base),0) qty')->first();
             if (! $costRow || abs((float) $costRow->qty) < 0.000001) {
                 throw ValidationException::withMessages(['stock_ledger'=>["Tidak ada dasar valuasi ledger DO untuk item {$item->id}. Posting receiving dibatalkan."]]);
@@ -701,7 +762,8 @@ class WarehouseLogisticsV3Service
             if(!$balance){DB::table('stk_inventory_balances')->insertOrIgnore(['id'=>(string)Str::ulid(),'outlet_id'=>$g->destination_id,'sku_id'=>$item->sku_id,'on_hand_qty'=>0,'average_unit_cost'=>0,'inventory_value'=>0,'last_movement_at'=>null,'lock_version'=>1,'created_at'=>now(),'updated_at'=>now()]);$balance=InventoryBalance::query()->where('outlet_id',$g->destination_id)->where('sku_id',$item->sku_id)->lockForUpdate()->firstOrFail();}
             $oldQty=round((float)$balance->on_hand_qty,4);$oldValue=round((float)$balance->inventory_value,2);$value=round($qty*$unitCost,2);$newQty=round($oldQty+$qty,4);$newValue=round($oldValue+$value,2);$avg=$newQty>0?round($newValue/$newQty,4):0;
             $balance->forceFill(['on_hand_qty'=>$newQty,'average_unit_cost'=>$avg,'inventory_value'=>$newValue,'last_movement_at'=>now(),'lock_version'=>((int)$balance->lock_version)+1])->save();
-            InventoryMovement::query()->create(['outlet_id'=>$g->destination_id,'sku_id'=>$item->sku_id,'movement_type'=>'goods_receipt','reference_type'=>'wh_v3_goods_receipt','reference_id'=>$g->id,'reference_line_id'=>$item->id,'business_date'=>($g->receipt_date ?: now('Asia/Jakarta')->toDateString()),'quantity'=>$qty,'unit_cost'=>$unitCost,'total_cost'=>$value,'balance_qty_after'=>$newQty,'average_cost_after'=>$avg,'inventory_value_after'=>$newValue,'metadata'=>['warehouse_logistics_v3'=>true,'warehouse_ledger_posting_id'=>$postingId,'not_received_qty_base'=>(float)$item->not_received_qty_base],'created_by_user_id'=>$userId]);
+            InventoryMovement::query()->create(['outlet_id'=>$g->destination_id,'sku_id'=>$item->sku_id,'movement_type'=>'goods_receipt','reference_type'=>'wh_v3_goods_receipt',// V5-I13-REF: new receiving is a distinct auditable stock credit, not replay of old stock.
+            'reference_id'=>$g->id,'reference_line_id'=>$movementLineId,'business_date'=>($g->receipt_date ?: now('Asia/Jakarta')->toDateString()),'quantity'=>$qty,'unit_cost'=>$unitCost,'total_cost'=>$value,'balance_qty_after'=>$newQty,'average_cost_after'=>$avg,'inventory_value_after'=>$newValue,'metadata'=>['warehouse_logistics_v3'=>true,'warehouse_ledger_posting_id'=>$postingId,'not_received_qty_base'=>(float)$item->not_received_qty_base],'created_by_user_id'=>$userId]);
         }
         DB::table('wh_v3_goods_receipts')->where('id',$g->id)->update(['outlet_inventory_posted_at'=>now(),'updated_at'=>now()]);
     }

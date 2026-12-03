@@ -211,6 +211,12 @@ class SaleConsumptionService
     private function postConsumption(Sale $sale, SaleItem $item, ?string $userId, string $reason): array
     {
         [$businessDate, $timezone] = $this->businessContext($sale);
+        // ERP-V10-I06 BEGIN guarded opt-in outlet/date router. Legacy stays default.
+        $v10Engine = app(\App\Services\Cogs\V10\I06SaleConsumptionEngine::class);
+        if ($v10Engine->enabledFor((string) $sale->outlet_id, $businessDate)) {
+            return $v10Engine->post($sale, $item, $businessDate, $timezone, $userId, $reason);
+        }
+        // ERP-V10-I06 END
         $existingEvent = SaleConsumption::query()
             ->where('sale_item_id', $item->id)
             ->where('movement_type', SaleConsumption::TYPE_CONSUMPTION)

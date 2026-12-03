@@ -59,7 +59,8 @@ class CogsFoundationCheckCommand extends Command
             && DB::table('access_portals')->where('code', 'warehouse')->where('is_active', true)->exists();
         $menuPaths = [
             '/portal/warehouse/dashboard',
-            '/cogs/uom-conversions',
+            // ERP-SKU-V1 I01: UI menu now belongs to the independent COGS portal.
+            '/portal/cogs/uom-conversions',
         ];
         $missingMenus = collect($menuPaths)->reject(fn (string $path) => Schema::hasTable('access_menus')
             && DB::table('access_menus')->where('path', $path)->where('is_active', true)->exists())->values();

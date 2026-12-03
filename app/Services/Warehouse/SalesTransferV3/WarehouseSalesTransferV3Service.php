@@ -263,7 +263,7 @@ class WarehouseSalesTransferV3Service
     {
         [$table,$numberCol]=$type==='sales_order'?['wh_v3_sales_orders','sales_order_number']:['wh_v3_transfer_orders','transfer_number'];$row=DB::table($table)->where('id',$id)->when($type==='sales_order',fn($q)=>$q->where('sales_channel','legacy'))->first();if(!$row||!$row->prepare_request_id)return;
         $p=DB::table('wh_v3_logistics_prepare_requests')->where('id',$row->prepare_request_id)->first();if(!$p)return;$d=DB::table('wh_v3_delivery_orders')->where('prepare_request_id',$p->id)->first();$g=$d?DB::table('wh_v3_goods_receipts')->where('delivery_order_id',$d->id)->first():null;
-        $status=(string)$row->status;if($g?->status==='completed')$status='completed';elseif($g?->status==='submitted')$status='goods-receipt';elseif($d)$status='on-delivery';elseif(in_array((string)$p->status,['queued','preparing'],true))$status='approved';
+        $status=(string)$row->status;if($g?->status==='completed')$status='completed';elseif($g?->status==='submitted')$status='goods-receipt';elseif($d)$status='on-delivery';elseif(/* V5-I12-TRANSFER-QUEUE: count/read Ready as an open Checker */in_array((string)$p->status,['queued','preparing','ready'],true))$status='approved';
         if($status!==$row->status)DB::table($table)->where('id',$id)->update(['status'=>$status,'completed_at'=>$status==='completed'?now():$row->completed_at,'updated_at'=>now()]);
     }
 

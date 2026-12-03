@@ -48,7 +48,7 @@ class StockCategoryController extends StockInventoryBaseController
         $userId = $request->user()?->id;
         $category = StockCategory::query()->create([
             ...$data,
-            'code' => strtoupper(trim($data['code'])),
+            'code' => $this->normalizeCode($data['code']),
             'name' => trim($data['name']),
             'description' => filled($data['description'] ?? null) ? trim($data['description']) : null,
             'is_active' => (bool) ($data['is_active'] ?? true),
@@ -69,7 +69,7 @@ class StockCategoryController extends StockInventoryBaseController
         $data = $this->validated($request, $category->id);
         $category->fill([
             ...$data,
-            'code' => strtoupper(trim($data['code'])),
+            'code' => $this->normalizeCode($data['code']),
             'name' => trim($data['name']),
             'description' => filled($data['description'] ?? null) ? trim($data['description']) : null,
             'is_active' => (bool) ($data['is_active'] ?? true),
@@ -106,6 +106,15 @@ class StockCategoryController extends StockInventoryBaseController
             'sort_order' => ['required', 'integer', 'min:0', 'max:999999'],
             'is_active' => ['nullable', 'boolean'],
         ]);
+    }
+
+    private function normalizeCode(string $code): string
+    {
+        $value = trim($code);
+
+        // ERP-SKU-V1 I01: keep the explicitly requested mixed-case category
+        // identifier stable, without changing existing category conventions.
+        return strcasecmp($value, 'Kol-Bar') === 0 ? 'Kol-Bar' : strtoupper($value);
     }
 
     private function serialize(StockCategory $category): array

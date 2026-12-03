@@ -7,6 +7,7 @@ use App\Models\Purchasing\FundRequest;
 use App\Models\Purchasing\FundRequestDecision;
 use App\Models\Purchasing\FundRequestItem;
 use App\Models\User;
+use App\Services\Security\ErpFixV1I10MatrixAuthority;
 use App\Support\Auth\UserAuthContextResolver;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
@@ -45,7 +46,7 @@ class FundRequestService
                 'source_type' => null,
                 'source_id' => null,
                 'source_key' => null,
-                'source_payload' => null,
+                'source_payload' => ['v18_i05_request_only' => true], // V18-I05-REQUEST-WITHOUT-PRICE: manual contract, without schema migration.
             ]);
 
             $this->recordEvent(
@@ -143,6 +144,7 @@ class FundRequestService
 
             $request->fill([
                 ...$this->normalizeHeader($data),
+                'source_payload' => array_merge((array) ($request->source_payload ?? []), ['v18_i05_request_only' => true]),
                 'updated_by_user_id' => $actor->id,
                 'lock_version' => (int) $request->lock_version + 1,
             ])->save();
@@ -241,6 +243,15 @@ class FundRequestService
                 ->first();
 
             if ($existingDecision) {
+                if ((string) $existingDecision->actor_user_id !== (string) $actor->id
+                    || (string) $existingDecision->action !== $action) {
+                    throw new ConflictHttpException('Idempotency key sudah digunakan oleh keputusan/aktor berbeda.');
+                }
+                // A retry is not an authorization bypass after Matrix revoke.
+                $retryPolicy = $this->approvalPolicy->evaluate($actor, $request);
+                if (! (bool) ($retryPolicy['allowed'] ?? false)) {
+                    throw new HttpException(403, 'Permission approval tidak lagi berlaku pada Access Matrix.');
+                }
                 return $request;
             }
 
@@ -251,6 +262,15 @@ class FundRequestService
             $policy = $this->approvalPolicy->evaluate($actor, $request);
             if (! (bool) ($policy['allowed'] ?? false)) {
                 throw new HttpException(403, (string) ($policy['reason'] ?? 'Anda tidak berhak memproses approval request ini.'));
+            }
+
+            // Four-eyes separation: creator/submitter cannot approve or reject
+            // their own request even when the Matrix allows this stage.
+            if (in_array((string) $actor->id, array_filter([
+                (string) $request->created_by_user_id,
+                (string) $request->submitted_by_user_id,
+            ]), true)) {
+                throw new HttpException(403, 'Pembuat/pengaju tidak boleh memutuskan pengajuan sendiri.');
             }
 
             if ($action === 'REJECT' && trim((string) $notes) === '') {
@@ -286,6 +306,7 @@ class FundRequestService
                 'metadata' => [
                     'approval_route' => $request->approval_route,
                     'requirement_label' => $policy['requirement_label'] ?? null,
+                    'v17_approval_context' => $policy['v17_approval_context'] ?? null,
                 ],
                 'occurred_at' => $now,
             ]);
@@ -345,7 +366,8 @@ class FundRequestService
             'status' => (string) $request->status,
             'status_label' => $this->statusLabel($request->status),
             'approval_route' => (string) $request->approval_route,
-            'approval_requirement' => $request->approval_route === FundRequest::APPROVAL_SPV_OUTLET ? 'SPV Outlet' : ('Chamber ' . $this->chamberLabel((string) $request->chamber_code)),
+            'request_only' => (bool) data_get($request->source_payload, 'v18_i05_request_only', false),
+            'approval_requirement' => $request->approval_route === FundRequest::APPROVAL_SPV_OUTLET ? 'SPV Outlet' : ('Executive Chamber ' . $this->chamberLabel((string) $request->chamber_code)),
             'currency' => (string) $request->currency,
             'subtotal' => (string) $request->subtotal,
             'tax_amount' => (string) $request->tax_amount,
@@ -462,6 +484,7 @@ class FundRequestService
                     'nisj' => $decision->actor->nisj,
                 ] : null,
                 'actor_snapshot' => $decision->actor_snapshot,
+                'v17_approval_context' => $decision->metadata['v17_approval_context'] ?? null,
                 'occurred_at' => $decision->occurred_at?->toIso8601String(),
             ])->values()->all(),
         ];
@@ -540,19 +563,20 @@ class FundRequestService
         $scope = $this->scopeService->resolve([
             ...$data,
             'request_type' => $requestType,
-            'chamber_code' => $chamber,
+            'chamber_code' => $requestType === FundRequest::TYPE_STOCK ? 'OUTLET' : $chamber,
         ]);
 
         return [
             'request_type' => $requestType,
-            'chamber_code' => $chamber,
+            'chamber_code' => $requestType === FundRequest::TYPE_STOCK && trim((string) ($data['source_key'] ?? '')) === '' ? 'OPERATIONAL' : $chamber,
             'scope_type' => $scope['scope_type'],
             'company_code' => $scope['company_code'],
             'marking' => $scope['marking'],
             'outlet_id' => $scope['outlet_id'],
             'request_date' => $data['request_date'],
             'needed_date' => $data['needed_date'],
-            'approval_route' => $requestType === FundRequest::TYPE_STOCK
+            // Manual outlet Stock -> Executive Operasional; automatic Stock bridge -> legacy SPV (backward compatible).
+            'approval_route' => $requestType === FundRequest::TYPE_STOCK && trim((string) ($data['source_key'] ?? '')) !== ''
                 ? FundRequest::APPROVAL_SPV_OUTLET
                 : FundRequest::APPROVAL_EXECUTIVE,
             'notes' => isset($data['notes']) ? trim((string) $data['notes']) ?: null : null,
@@ -571,10 +595,13 @@ class FundRequestService
         $taxAmount = 0.0;
         $grandTotal = 0.0;
 
+        // V18-I05-REQUEST-WITHOUT-PRICE: never trust price/tax from manual request clients.
+        // Automatic source bridges retain legacy price and tax for backwards compatibility.
+        $requestOnly = $request->source_key === null;
         foreach (array_values($items) as $index => $row) {
             $qty = round((float) ($row['qty'] ?? 0), 4);
-            $unitPrice = round((float) ($row['estimated_unit_price'] ?? 0), 2);
-            $taxMode = strtoupper(trim((string) ($row['tax_mode'] ?? 'NO_TAX')));
+            $unitPrice = $requestOnly ? 0.0 : round((float) ($row['estimated_unit_price'] ?? 0), 2);
+            $taxMode = $requestOnly ? 'NO_TAX' : strtoupper(trim((string) ($row['tax_mode'] ?? 'NO_TAX')));
             $taxPercent = $taxMode === 'TAX' ? round((float) ($row['tax_percent'] ?? 11), 4) : 0.0;
             $lineSubtotal = round($qty * $unitPrice, 2);
             $lineTax = $taxMode === 'TAX' ? round($lineSubtotal * $taxPercent / 100, 2) : 0.0;
@@ -687,10 +714,9 @@ class FundRequestService
         $isApproved = $request->status === FundRequest::STATUS_APPROVED;
         $isStock = $request->request_type === FundRequest::TYPE_STOCK;
         $canRecoverOrder = $canEditAny
-            || $this->isAdministrator($viewer)
-            || $viewer->can('purchasing.purchase_order.create')
-            || $viewer->can('purchasing.service_order.create')
-            || $viewer->can('purchasing.reimburse_order.create');
+            || app(ErpFixV1I10MatrixAuthority::class)->hasMatrixPermission($viewer, 'purchasing.purchase_order.create')
+            || app(ErpFixV1I10MatrixAuthority::class)->hasMatrixPermission($viewer, 'purchasing.service_order.create')
+            || app(ErpFixV1I10MatrixAuthority::class)->hasMatrixPermission($viewer, 'purchasing.reimburse_order.create');
 
         return [
             'view' => (bool) ($menuCapabilities['view'] ?? true),
@@ -700,7 +726,7 @@ class FundRequestService
             'approve' => $isAwaiting && (bool) ($approval['allowed'] ?? false),
             'reject' => $isAwaiting && (bool) ($approval['allowed'] ?? false),
             'print' => $isApproved,
-            'generate_order' => $isApproved && ! $isStock && ! $hasGeneratedOrder && $canRecoverOrder,
+            'generate_order' => $isApproved && ! (bool) data_get($request->source_payload, 'v18_i05_request_only', false) && ! $isStock && ! $hasGeneratedOrder && $canRecoverOrder,
             'approval_reason' => $approval['reason'] ?? null,
             'approval_requirement' => $approval['requirement_label'] ?? null,
         ];
@@ -778,16 +804,6 @@ class FundRequestService
         if ($lockVersion < 1 || (int) $request->lock_version !== $lockVersion) {
             throw new ConflictHttpException('Dokumen telah berubah. Muat ulang detail sebelum menyimpan atau submit.');
         }
-    }
-
-    private function isAdministrator(User $user): bool
-    {
-        $seedAdmin = trim((string) config('pos.seed_admin.nisj', '10012501000'));
-        if ($seedAdmin !== '' && (string) $user->nisj === $seedAdmin) {
-            return true;
-        }
-
-        return $user->hasAnyRole(['admin', 'administrator', 'super-admin', 'superadmin']);
     }
 
     private function requestTypeLabel(string $type): string

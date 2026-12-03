@@ -66,14 +66,30 @@ final class WarehouseLogisticsItemMatrixV13I19Service
                 ->orderBy('destination_outlet.name')->get()->groupBy('sku_id');
         }
 
-        $items = collect($page->items())->map(function ($sku) use ($metrics, $outlets): array {
+        // V5-I12-MATRIX: return actionable individual document lines, not a misleading global SKU flag.
+        // Restrict by current SKU page, the same warehouse/date/status filters, and outstanding approved qty.
+        $readyRows = collect();
+        $readyRowsTruncated = false;
+        if ($type === 'checker' && $skuIds) {
+            $candidate = (clone $base)->whereIn('i.sku_id', $skuIds)
+                ->whereIn('d.status', ['queued','preparing','ready'])
+                ->where('i.approved_qty_base','>',0)
+                ->whereRaw('i.approved_qty_base > COALESCE((SELECT SUM(di.sent_qty_base) FROM wh_v3_delivery_order_items as di WHERE di.prepare_item_id=i.id),0) + 0.0001')
+                ->select('i.id as prepare_item_id','i.sku_id','i.checker_ready_at',
+                    'd.id as prepare_id','d.prepare_number','d.status as prepare_status','d.destination_type','d.destination_id')
+                ->orderBy('d.created_at')->orderBy('d.id')->limit(1001)->get();
+            $readyRowsTruncated = $candidate->count() > 1000;
+            $readyRows = $candidate->take(1000)->groupBy(fn ($r) => (string) $r->sku_id.'|'.(string) $r->destination_type.'|'.(string) $r->destination_id);
+        }
+        $items = collect($page->items())->map(function ($sku) use ($metrics, $outlets, $readyRows): array {
             $data = [
                 'sku_id' => (string) $sku->sku_id, 'sku_code' => (string) $sku->sku_code,
                 'item_name' => (string) $sku->item_name, 'base_uom' => (string) $sku->base_uom,
                 'document_count' => (int) $sku->document_count,
             ];
             foreach ($metrics as $k) $data[$k] = round((float) $sku->{$k}, 4);
-            $data['destinations'] = collect($outlets->get((string) $sku->sku_id, []))->map(function ($r) use ($metrics): array {
+            $data['destinations'] = collect($outlets->get((string) $sku->sku_id, []))->map(function ($r) use ($metrics, $sku, $readyRows): array {
+                // V5-I12-DESTINATION: readiness targets one prepare line in this outlet, not a whole SKU across outlets.
                 $out = [
                     'destination_type' => (string) $r->destination_type,
                     'destination_id' => (string) $r->destination_id,
@@ -82,6 +98,13 @@ final class WarehouseLogisticsItemMatrixV13I19Service
                     'document_count' => (int) $r->document_count,
                 ];
                 foreach ($metrics as $k) $out[$k] = round((float) $r->{$k}, 4);
+                // V5-I12-DOCS: UI actions carry prepare+item ULIDs to server-side warehouse validation.
+                $key = (string) $sku->sku_id.'|'.(string) $r->destination_type.'|'.(string) $r->destination_id;
+                $out['ready_documents'] = collect($readyRows->get($key, []))->map(fn ($d) => [
+                    'prepare_id'=>(string)$d->prepare_id, 'prepare_item_id'=>(string)$d->prepare_item_id,
+                    'prepare_number'=>(string)$d->prepare_number, 'document_status'=>(string)$d->prepare_status,
+                    'checker_ready'=>$d->checker_ready_at !== null,
+                ])->values()->all();
                 return $out;
             })->values()->all();
             return $data;
@@ -89,6 +112,8 @@ final class WarehouseLogisticsItemMatrixV13I19Service
 
         return [
             'resource' => $type, 'unit' => 'BASE_UOM',
+            // V5-I12-TRUNCATION: large date ranges should be narrowed before marking every destination Ready.
+            'ready_rows_truncated' => $readyRowsTruncated,
             'date_range' => ['from' => $from, 'to' => $to],
             'items' => $items,
             'pagination' => [

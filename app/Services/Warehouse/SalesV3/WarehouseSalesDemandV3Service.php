@@ -29,7 +29,7 @@ class WarehouseSalesDemandV3Service
             'logistics_queued' => DB::table('wh_v3_logistics_prepare_requests')
                 ->where('warehouse_id', $warehouseId)
                 ->where('source_type', 'stock_request')
-                ->whereIn('status', ['queued','preparing'])
+                /* V5-I12-SALES-QUEUE: count/read Ready as an open Checker */->whereIn('status', ['queued','preparing','ready'])
                 ->count(),
         ];
     }

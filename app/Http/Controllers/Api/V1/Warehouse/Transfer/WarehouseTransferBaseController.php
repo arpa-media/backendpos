@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1\Warehouse\Transfer;
 
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\Common\ApiResponse;
+use App\Services\Security\ErpFixV1I10MatrixAuthority;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -21,10 +22,7 @@ abstract class WarehouseTransferBaseController extends Controller
         if (! $user) {
             return false;
         }
-        $user->loadMissing('accessAssignment.role');
-        $role = strtoupper(trim((string) ($user->accessAssignment?->role?->code ?? '')));
-        return $role === 'ADMIN'
-            || $user->hasAnyRole(['admin', 'administrator', 'superadmin', 'super-admin'])
-            || $user->can('warehouse.transfer.checker.override');
+        return app(ErpFixV1I10MatrixAuthority::class)
+            ->hasMatrixPermission($user, 'warehouse.transfer.checker.override');
     }
 }

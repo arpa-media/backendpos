@@ -5,6 +5,8 @@ namespace App\Http\Controllers\Api\V1\Finance;
 use App\Http\Controllers\Controller;
 use App\Services\Finance\FinanceDailySalesSnapshotService;
 use App\Services\Finance\FinanceOverhandleSourceService;
+use App\Services\Finance\FinanceOutletCashI20Service;
+use App\Support\Finance\OverhandleReportSequenceI16;
 use App\Support\BackofficeOutletScope;
 use App\Support\Finance\FinanceScopeResolver;
 use App\Support\FinanceOutletFilter;
@@ -18,7 +20,8 @@ use Illuminate\Validation\ValidationException;
 
 class FinanceOverhandleReportController extends Controller
 {
-    private const SHIFT_TYPES = ['opening', 'over', 'closing'];
+    // Keep three legacy values valid for older cached clients.
+    private const SHIFT_TYPES = ['report_1', 'report_2', 'report_3', 'report_4', 'opening', 'over', 'closing'];
 
     public function __construct(
         private readonly FinanceDailySalesSnapshotService $salesSnapshot,
@@ -57,37 +60,35 @@ class FinanceOverhandleReportController extends Controller
             $validated['snapshot_time'],
         );
 
-        $existing = DB::table('finance_overhandle_reports')
-            ->where('outlet_id', $scope['outlet_id'])
-            ->where('business_date', '=', $validated['date'])
-            ->where('shift_type', $validated['shift_type'])
-            ->first();
+        $reportKey = OverhandleReportSequenceI16::canonical($validated['shift_type']);
+        $entries = $this->loadEntries($validated['date'], $scope['outlet_id']);
+        $existing = collect($entries)->firstWhere('shift_type', $reportKey);
+        $existingDetails = collect($existing['payment_methods'] ?? [])
+            ->keyBy(fn ($row) => OverhandleReportSequenceI16::paymentKey((string) ($row['payment_method'] ?? '')));
+        $inherited = OverhandleReportSequenceI16::inheritedBefore($entries, $reportKey);
 
-        $existingDetails = $existing
-            ? DB::table('finance_overhandle_report_payments')
-                ->where('report_id', $existing->id)
-                ->get()
-                ->keyBy(fn ($row) => mb_strtolower((string) $row->payment_method_name))
-            : collect();
-
-        $payments = collect($snapshot['payment_methods'])->map(function (array $row) use ($existingDetails): array {
-            $existing = $existingDetails->get(mb_strtolower((string) $row['payment_method']));
+        $payments = collect($snapshot['payment_methods'])->map(function (array $row) use ($existingDetails, $inherited): array {
+            $key = OverhandleReportSequenceI16::paymentKey((string) $row['payment_method']);
+            $stored = $existingDetails->get($key);
             $pos = (int) ($row['tkj_pos'] ?? 0);
 
             return [
                 'payment_method_id' => $row['payment_method_id'] ?? null,
                 'payment_method' => (string) $row['payment_method'],
                 'tkj_pos' => $pos,
-                // Default aktual = POS. User hanya perlu mengubah bila fisik/bank berbeda.
-                'actual' => $existing ? (int) $existing->actual_amount : $pos,
-                'note' => $existing ? (string) ($existing->note ?? '') : '',
+                // Fresh snapshot uses current POS value; existing manual actual is preserved.
+                'actual' => $stored ? (int) ($stored['actual'] ?? 0) : $pos,
+                'note' => $stored ? (string) ($stored['note'] ?? '') : '',
+                'inherited_note' => (string) ($inherited['payment_methods'][$key] ?? ''),
             ];
         })->values()->all();
 
         return response()->json(['data' => [
             'scope' => $scope,
             'date' => $validated['date'],
-            'shift_type' => $validated['shift_type'],
+            'shift_type' => $reportKey,
+            'report_name' => $existing['report_name'] ?? OverhandleReportSequenceI16::label($reportKey),
+            'inherited_note' => (string) $inherited['note'],
             'snapshot_time' => $validated['snapshot_time'],
             'snapshot_at_local' => $snapshot['snapshot_at_local'],
             'snapshot_at_utc' => $snapshot['snapshot_at_utc'],
@@ -99,7 +100,8 @@ class FinanceOverhandleReportController extends Controller
                 'tax_total' => (int) $snapshot['tax_total'],
                 'rounding_total' => (int) $snapshot['rounding_total'],
             ],
-            'existing' => $existing ? $this->transformEntry($existing) : null,
+            'finance_cash' => app(FinanceOutletCashI20Service::class)->one($scope['outlet_id'], $validated['date']),
+            'existing' => $existing,
         ]]);
     }
 
@@ -108,6 +110,7 @@ class FinanceOverhandleReportController extends Controller
         $validated = $request->validate([
             'date' => ['required', 'date_format:Y-m-d'],
             'shift_type' => ['required', Rule::in(self::SHIFT_TYPES)],
+            'report_name' => ['nullable', 'string', 'max:120'],
             'snapshot_time' => ['required', 'date_format:H:i'],
             'outlet_filter' => ['nullable', 'string', 'max:100'],
             'modal_amount' => ['nullable', 'numeric', 'min:0'],
@@ -155,25 +158,42 @@ class FinanceOverhandleReportController extends Controller
         }
 
         $now = now();
-        $existingId = DB::table('finance_overhandle_reports')
+        $reportKey = OverhandleReportSequenceI16::canonical($validated['shift_type']);
+        $legacyKey = OverhandleReportSequenceI16::oldKey($reportKey);
+        $existingRow = DB::table('finance_overhandle_reports')
             ->where('outlet_id', $scope['outlet_id'])
             ->where('business_date', '=', $validated['date'])
-            ->where('shift_type', $validated['shift_type'])
-            ->value('id');
-        $entryId = (string) ($existingId ?: Str::ulid());
+            ->whereIn('shift_type', array_values(array_filter([$reportKey, $legacyKey])))
+            ->orderByRaw('CASE WHEN shift_type = ? THEN 0 ELSE 1 END', [$reportKey])
+            ->first(['id', 'shift_type', 'report_name']);
+        $entryId = (string) ($existingRow?->id ?: Str::ulid());
+        // Updating a historical report retains its storage key, rather than duplicating rows.
+        $storageShiftType = (string) ($existingRow?->shift_type ?: $reportKey);
+        $reportName = trim((string) ($validated['report_name'] ?? $existingRow?->report_name ?? ''))
+            ?: OverhandleReportSequenceI16::label($reportKey);
         $userId = (string) ($request->user()?->getAuthIdentifier() ?? '');
+
+        // I20: Finance is authoritative for the three cash positions. Ignore
+        // client-supplied modal/petty/magic amounts (including cached legacy APKs).
+        $cashPositionI20 = app(FinanceOutletCashI20Service::class)->one($scope['outlet_id'], $validated['date']);
+        $historicCashI20 = $existingRow ? DB::table('finance_overhandle_reports')
+            ->where('id', $entryId)->first(['modal_amount', 'petty_cash_amount', 'magic_amount']) : null;
+        $modalI20 = $cashPositionI20['has_modal_entry'] ? $cashPositionI20['modal_amount'] : (float) ($historicCashI20->modal_amount ?? 0);
+        $magicI20 = $cashPositionI20['has_magic_entry'] ? $cashPositionI20['magic_amount'] : (float) ($historicCashI20->magic_amount ?? 0);
+        $pettyI20 = $cashPositionI20['has_basis'] ? $cashPositionI20['petty_cash_balance'] : (float) ($historicCashI20->petty_cash_amount ?? 0);
 
         $payload = [
             'company_code' => $this->financeScope->companyForOutlet($scope['outlet_id']),
             'outlet_id' => $scope['outlet_id'],
             'business_date' => $validated['date'],
-            'shift_type' => $validated['shift_type'],
+            'shift_type' => $storageShiftType,
+            'report_name' => $reportName,
             'snapshot_time' => $validated['snapshot_time'],
             'snapshot_at_utc' => $snapshot['snapshot_at_utc'],
             'timezone' => $scope['timezone'],
-            'modal_amount' => (float) ($validated['modal_amount'] ?? 0),
-            'petty_cash_amount' => (float) ($validated['petty_cash_amount'] ?? 0),
-            'magic_amount' => (float) ($validated['magic_amount'] ?? 0),
+            'modal_amount' => (float) $modalI20,
+            'petty_cash_amount' => (float) $pettyI20,
+            'magic_amount' => (float) $magicI20,
             'tkj_pos_total' => $posTotal,
             'actual_total' => $actualTotal,
             'difference_total' => $actualTotal - $posTotal,
@@ -325,7 +345,7 @@ class FinanceOverhandleReportController extends Controller
         $rows = DB::table('finance_overhandle_reports')
             ->where('outlet_id', $outletId)
             ->where('business_date', '=', $date)
-            ->orderByRaw("CASE shift_type WHEN 'opening' THEN 1 WHEN 'over' THEN 2 WHEN 'closing' THEN 3 ELSE 9 END")
+            ->orderByRaw("CASE shift_type WHEN 'report_1' THEN 1 WHEN 'opening' THEN 1 WHEN 'report_2' THEN 2 WHEN 'over' THEN 2 WHEN 'report_3' THEN 3 WHEN 'report_4' THEN 4 WHEN 'closing' THEN 4 ELSE 9 END")
             ->get();
         $details = $rows->isEmpty() ? collect() : DB::table('finance_overhandle_report_payments')
             ->whereIn('report_id', $rows->pluck('id')->all())
@@ -333,7 +353,7 @@ class FinanceOverhandleReportController extends Controller
             ->get()
             ->groupBy('report_id');
 
-        return $rows->map(function ($row) use ($details): array {
+        $rawEntries = $rows->map(function ($row) use ($details): array {
             $entry = $this->transformEntry($row);
             $entry['payment_methods'] = collect($details[(string) $row->id] ?? [])->map(fn ($detail) => [
                 'payment_method_id' => $detail->payment_method_id ? (string) $detail->payment_method_id : null,
@@ -345,6 +365,17 @@ class FinanceOverhandleReportController extends Controller
             ])->values()->all();
             return $entry;
         })->values()->all();
+
+        $entriesI20 = OverhandleReportSequenceI16::decorate($rawEntries);
+        if (!$entriesI20) return $entriesI20;
+        $cashI20 = app(FinanceOutletCashI20Service::class)->one($outletId, $date);
+        foreach ($entriesI20 as &$entryI20) {
+            if ($cashI20['has_modal_entry']) $entryI20['modal_amount'] = $cashI20['modal_amount'];
+            if ($cashI20['has_magic_entry']) $entryI20['magic_amount'] = $cashI20['magic_amount'];
+            if ($cashI20['has_basis']) $entryI20['petty_cash_amount'] = $cashI20['petty_cash_balance'];
+        }
+        unset($entryI20);
+        return $entriesI20;
     }
 
     private function transformEntry(object $row): array
@@ -355,6 +386,7 @@ class FinanceOverhandleReportController extends Controller
             'outlet_id' => (string) $row->outlet_id,
             'date' => (string) $row->business_date,
             'shift_type' => (string) $row->shift_type,
+            'report_name' => (string) ($row->report_name ?? ''),
             'snapshot_time' => substr((string) $row->snapshot_time, 0, 5),
             'timezone' => (string) $row->timezone,
             'modal_amount' => (float) $row->modal_amount,
@@ -381,9 +413,14 @@ class FinanceOverhandleReportController extends Controller
         foreach ([['Modal', 'modal_amount'], ['Petty Cash', 'petty_cash_amount'], ['Magic', 'magic_amount']] as [$label, $key]) {
             $moneyRows[] = [
                 'label' => $label,
-                'opening' => (float) data_get($byShift, 'opening.'.$key, 0),
-                'over' => (float) data_get($byShift, 'over.'.$key, 0),
-                'closing' => (float) data_get($byShift, 'closing.'.$key, 0),
+                'report_1' => (float) data_get($byShift, 'report_1.'.$key, 0),
+                'report_2' => (float) data_get($byShift, 'report_2.'.$key, 0),
+                'report_3' => (float) data_get($byShift, 'report_3.'.$key, 0),
+                'report_4' => (float) data_get($byShift, 'report_4.'.$key, 0),
+                // Keep historical recap keys for integrations still expecting them.
+                'opening' => (float) data_get($byShift, 'report_1.'.$key, 0),
+                'over' => (float) data_get($byShift, 'report_2.'.$key, 0),
+                'closing' => (float) data_get($byShift, 'report_4.'.$key, 0),
             ];
         }
 
@@ -393,15 +430,19 @@ class FinanceOverhandleReportController extends Controller
             'entries' => array_values($entries),
             'recap' => [
                 'money_rows' => $moneyRows,
-                'has_opening' => $byShift->has('opening'),
-                'has_over' => $byShift->has('over'),
-                'has_closing' => $byShift->has('closing'),
-                'closing_sales_total' => (float) data_get($byShift, 'closing.sales_total_at_snapshot', 0),
-                'closing_actual_total' => (float) data_get($byShift, 'closing.actual_total', 0),
-                'closing_difference_total' => (float) data_get($byShift, 'closing.difference_total', 0),
-                'closing_discount_total' => (float) data_get($byShift, 'closing.discount_total_at_snapshot', 0),
-                'closing_tax_total' => (float) data_get($byShift, 'closing.tax_total_at_snapshot', 0),
-                'closing_rounding_total' => (float) data_get($byShift, 'closing.rounding_total_at_snapshot', 0),
+                'has_report_1' => $byShift->has('report_1'),
+                'has_report_2' => $byShift->has('report_2'),
+                'has_report_3' => $byShift->has('report_3'),
+                'has_report_4' => $byShift->has('report_4'),
+                'has_opening' => $byShift->has('report_1'),
+                'has_over' => $byShift->has('report_2'),
+                'has_closing' => $byShift->has('report_4'),
+                'closing_sales_total' => (float) data_get($byShift, 'report_4.sales_total_at_snapshot', 0),
+                'closing_actual_total' => (float) data_get($byShift, 'report_4.actual_total', 0),
+                'closing_difference_total' => (float) data_get($byShift, 'report_4.difference_total', 0),
+                'closing_discount_total' => (float) data_get($byShift, 'report_4.discount_total_at_snapshot', 0),
+                'closing_tax_total' => (float) data_get($byShift, 'report_4.tax_total_at_snapshot', 0),
+                'closing_rounding_total' => (float) data_get($byShift, 'report_4.rounding_total_at_snapshot', 0),
             ],
             'reconciliation_source' => $this->source->closingForReconciliation($scope['outlet_id'], $date),
         ];

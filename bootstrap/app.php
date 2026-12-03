@@ -79,8 +79,8 @@ return Application::configure(basePath: dirname(__DIR__))
 
         $middleware->alias([
             'role' => RoleMiddleware::class,
-            'permission' => PermissionMiddleware::class,
-            'permission_or_snapshot' => PermissionOrSnapshot::class,
+            'permission' => \App\Http\Middleware\ErpFixV1I11P03Permission::class,
+            'permission_or_snapshot' => \App\Http\Middleware\ErpFixV1I11P03PermissionOrSnapshot::class,
             'role_or_permission' => RoleOrPermissionMiddleware::class,
             // Run AFTER auth:sanctum so $request->user() is available.
             'outlet_scope' => ResolveOutletScope::class,
@@ -101,6 +101,10 @@ return Application::configure(basePath: dirname(__DIR__))
         // Console > System Health.
         $middleware->appendToGroup('api', [
             \App\Http\Middleware\ObserveReportRequest::class,
+            // ERP V7 I10: all API modules, including route files loaded outside routes/api.php.
+            \App\Http\Middleware\ErpV7I10ReportOnlyGate::class,
+            // ERP V11 I24: fail-closed cutover gate for V11 HTTP mutations only.
+            \App\Http\Middleware\ErpV11I24CutoverGate::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {

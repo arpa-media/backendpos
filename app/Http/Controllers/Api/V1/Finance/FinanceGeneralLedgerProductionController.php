@@ -28,7 +28,7 @@ final class FinanceGeneralLedgerProductionController extends Controller
     {
         $data=$this->filters($request);
         [$ids,$corporate]=$this->accessScope($request);
-        try { $result=$this->service->exportData($id,$data,$ids,$corporate); }
+        try { $result=$this->service->prepareStreamExport($id,$data,$ids,$corporate); }
         catch(InvalidArgumentException $e) { abort(422, $e->getMessage()); }
         $account=$result['account'] ?? [];
         $safe=preg_replace('/[^A-Za-z0-9_-]+/','-',(string)($account['code'] ?? 'ledger'));
@@ -47,14 +47,14 @@ final class FinanceGeneralLedgerProductionController extends Controller
             fputcsv($h,[]);
             fputcsv($h,['Tanggal Jurnal','Tanggal Bisnis','Jurnal','Source','Reference','PT','Outlet','Marking','Keterangan','Debit','Credit','Saldo']);
             fputcsv($h,['','','OPENING','','','','','','Saldo Awal','','',$result['opening_balance'] ?? 0]);
-            foreach($result['items'] ?? [] as $r) {
+            $endingBalance = $this->service->streamPreparedExportRows($result, static function(array $r) use($h): void {
                 fputcsv($h,[
                     $r['journal_date'] ?? '',$r['business_date'] ?? '',$r['journal_no'] ?? '',$r['source_type'] ?? '',$r['reference_no'] ?? '',
                     $r['company_code'] ?? '',$r['outlet_name'] ?? '',$r['marking'] ?? '',$r['description'] ?? '',
                     (float)($r['debit'] ?? 0),(float)($r['credit'] ?? 0),(float)($r['running_balance'] ?? 0),
                 ]);
-            }
-            fputcsv($h,[]); fputcsv($h,['','','CLOSING','','','','','','Saldo Akhir','','',$result['ending_balance'] ?? 0]);
+            });
+            fputcsv($h,[]); fputcsv($h,['','','CLOSING','','','','','','Saldo Akhir','','',$endingBalance]);
             fclose($h);
         },$filename,['Content-Type'=>'text/csv; charset=UTF-8','Cache-Control'=>'no-store, no-cache, must-revalidate']);
     }

@@ -6,6 +6,8 @@ use App\Models\StockInventory\InventoryBalance;
 use App\Models\StockInventory\InventoryMovement;
 use App\Services\Warehouse\Iteration07\WarehouseDispatchStockV7Service;
 use Illuminate\Support\Facades\DB;
+// V5-I13-SCHEMA: restart extension may be absent on legacy DB until migration.
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -56,6 +58,10 @@ final class WarehousePartialOutletReceivingI05Service
             if ($d->source_type !== 'stock_request') throw ValidationException::withMessages(['source_type'=>['Penerimaan bertahap I05 hanya untuk Stock Request outlet. Gunakan receiving existing untuk alur lainnya.']]);
             $g = DB::table('wh_v3_goods_receipts')->where('delivery_order_id',$deliveryId)->lockForUpdate()->first();
             if (! $g) throw ValidationException::withMessages(['goods_receipt'=>['Draft Goods Receipt tidak tersedia.']]);
+            // V5-I13-PARTIAL-GUARD: cycle restart uses final receive so batch ledger never double posts.
+            if (Schema::hasColumn('wh_v3_goods_receipts', 'v5_i13_receive_cycle') && (int)$g->v5_i13_receive_cycle > 0) {
+                throw ValidationException::withMessages(['status'=>['GR yang dibuka ulang harus disubmit melalui penerimaan final (bukan partial).']]);
+            }
             $key = trim((string) $payload['idempotency_key']);
             $byId = collect($payload['items'])->keyBy(fn ($row) => (string) $row['item_id']);
             // Sort and normalize exact values for stable retries regardless of UI item order.

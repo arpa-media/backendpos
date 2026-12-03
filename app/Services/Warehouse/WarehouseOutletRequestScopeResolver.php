@@ -5,6 +5,7 @@ namespace App\Services\Warehouse;
 use App\Models\Assignment;
 use App\Models\Outlet;
 use App\Models\User;
+use App\Services\Security\ErpFixV1I10MatrixAuthority;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
 
@@ -22,7 +23,9 @@ class WarehouseOutletRequestScopeResolver
 
         $user->loadMissing(['outlet', 'employee.assignment.outlet', 'accessAssignment.role']);
         $roleCode = strtoupper(trim((string) ($user->accessAssignment?->role?->code ?? '')));
-        $isAdmin = $this->isAdministrator($user, $roleCode);
+        $authority = app(ErpFixV1I10MatrixAuthority::class);
+        $isAdmin = $authority->isAdministrator($user)
+            && $authority->hasMatrixPermission($user, 'stock_inventory.request_stock.view');
         $assignment = $this->currentAssignment($user);
         $assignedOutlet = $assignment?->outlet;
         if (! $this->isOutlet($assignedOutlet)) {
@@ -119,12 +122,4 @@ class WarehouseOutletRequestScopeResolver
             && (bool) $outlet->is_active;
     }
 
-    private function isAdministrator(User $user, string $roleCode): bool
-    {
-        $seedAdminNisj = trim((string) config('pos.seed_admin.nisj', '10012501000'));
-
-        return $roleCode === 'ADMIN'
-            || $user->hasAnyRole(['admin', 'administrator', 'superadmin', 'super-admin'])
-            || ($seedAdminNisj !== '' && (string) $user->nisj === $seedAdminNisj);
-    }
 }

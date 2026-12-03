@@ -1,0 +1,134 @@
+{
+  "contract": "ERP-FIX-V1-I11-P02",
+  "authority": "ACCESS_MATRIX",
+  "source": "I11-P01 read-only role audit, 393 web role edges / 80 unmapped edges / 68 distinct names",
+  "policy_path_namespace": "I10 policy-only hidden prefix (compatibility)",
+  "groups": [
+    {
+      "portal": "human-resource",
+      "domain": "SECURITY_GOVERNANCE",
+      "risk": "REVIEW_ONLY",
+      "state": "INACTIVE_REVIEW",
+      "permissions": ["admin.access"]
+    },
+    {
+      "portal": "finance",
+      "domain": "COGS_POSTING",
+      "risk": "CRITICAL",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["finance.cogs_posting.manage_mapping", "finance.cogs_posting.post", "finance.cogs_posting.reopen"]
+    },
+    {
+      "portal": "finance",
+      "domain": "GENERAL_LEDGER",
+      "risk": "CRITICAL",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["finance.general_posting.post", "finance.general_posting.reopen", "finance.journal.post", "finance.journal.reverse"]
+    },
+    {
+      "portal": "finance",
+      "domain": "PAYROLL_POSTING",
+      "risk": "CRITICAL",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["finance.payroll_posting.approve", "finance.payroll_posting.pay", "finance.payroll_posting.post", "finance.payroll_posting.reverse_accrual", "finance.payroll_posting.reverse_payment", "finance.payroll_posting.submit", "finance.payroll_posting.unapprove"]
+    },
+    {
+      "portal": "finance",
+      "domain": "PURCHASING_POSTING",
+      "risk": "CRITICAL",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["finance.purchasing_posting.manage_mapping", "finance.purchasing_posting.post", "finance.purchasing_posting.reopen", "finance.purchasing_posting.retry_auto"]
+    },
+    {
+      "portal": "finance",
+      "domain": "RECONCILIATION_SETTLEMENT",
+      "risk": "CRITICAL",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["finance.reconciliation.post", "finance.reconciliation.reopen", "finance.settlement.manage_mapping", "finance.settlement.post", "finance.settlement.reopen"]
+    },
+    {
+      "portal": "finance",
+      "domain": "TREASURY_CASH_BANK",
+      "risk": "HIGH",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["finance.treasury.bank.in.approve", "finance.treasury.bank.in.submit", "finance.treasury.bank.out.approve", "finance.treasury.bank.out.submit", "finance.treasury.book.transfer.approve", "finance.treasury.book.transfer.submit", "finance.treasury.cash.in.approve", "finance.treasury.cash.in.submit", "finance.treasury.cash.out.approve", "finance.treasury.cash.out.submit"]
+    },
+    {
+      "portal": "human-resource",
+      "domain": "HR_DEVELOPMENT",
+      "risk": "HIGH",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["hr.development.badge.manage", "hr.development.unpublish"]
+    },
+    {
+      "portal": "human-resource",
+      "domain": "HR_SCHEDULE_IMPORT_EXPORT",
+      "risk": "HIGH",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["hr.schedule.export", "hr.schedule.import"]
+    },
+    {
+      "portal": "purchasing",
+      "domain": "AP_AR_PAYMENTS",
+      "risk": "CRITICAL",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["purchasing.account_payable.payment", "purchasing.account_receivable.payment"]
+    },
+    {
+      "portal": "purchasing",
+      "domain": "LEGACY_FUND_REQUEST",
+      "risk": "HIGH",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["purchasing.fund_request.reject", "purchasing.fund_request.submit"]
+    },
+    {
+      "portal": "purchasing",
+      "domain": "GO_LIVE",
+      "risk": "CRITICAL",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["purchasing.go_live.run"]
+    },
+    {
+      "portal": "purchasing",
+      "domain": "INVOICE_ISSUE_PAYMENT",
+      "risk": "CRITICAL",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["purchasing.incoming_invoice.issue", "purchasing.incoming_invoice.payment", "purchasing.outgoing_invoice.issue", "purchasing.outgoing_invoice.payment"]
+    },
+    {
+      "portal": "purchasing",
+      "domain": "PURCHASE_ORDER",
+      "risk": "HIGH",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["purchasing.purchase_order.reject", "purchasing.purchase_order.submit"]
+    },
+    {
+      "portal": "purchasing",
+      "domain": "RECONCILIATION",
+      "risk": "CRITICAL",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["purchasing.reconciliation.apply", "purchasing.reconciliation.resolve", "purchasing.reconciliation.scan"]
+    },
+    {
+      "portal": "purchasing",
+      "domain": "REIMBURSE_SERVICE_ORDER",
+      "risk": "HIGH",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["purchasing.reimburse_order.reject", "purchasing.reimburse_order.submit", "purchasing.service_order.reject", "purchasing.service_order.submit"]
+    },
+    {
+      "portal": "warehouse",
+      "domain": "WAREHOUSE_FINANCE_TREASURY",
+      "risk": "HIGH",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["warehouse.finance.bank.in.approve", "warehouse.finance.bank.in.submit", "warehouse.finance.bank.out.approve", "warehouse.finance.bank.out.submit", "warehouse.finance.book.transfer.approve", "warehouse.finance.book.transfer.submit", "warehouse.finance.cash.in.approve", "warehouse.finance.cash.in.submit", "warehouse.finance.cash.out.approve", "warehouse.finance.cash.out.submit"]
+    },
+    {
+      "portal": "warehouse",
+      "domain": "WAREHOUSE_FINANCE_GL",
+      "risk": "CRITICAL",
+      "state": "ACTIVE_POLICY",
+      "permissions": ["warehouse.finance.general_posting.post", "warehouse.finance.general_posting.reverse"]
+    }
+  ]
+}

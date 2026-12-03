@@ -51,14 +51,51 @@ Route::prefix('v1')->group(function () {
     // and allow admin to select outlet via header X-Outlet-Id.
     Route::middleware(['auth:sanctum', 'outlet_scope', 'outlet_timezone'])->group(function () {
 
+        // V17-R01: company + chamber resolver; additive read-only routes.
+        require __DIR__ . '/backoffice_v17_r01.php';
+        // GA I13: bounded requester gateway, independent from retired V17 report launcher.
+        require __DIR__ . '/ga_i13.php';
+        // SPV I11: read-only menu and dashboard, with authoritative Matrix + outlet checks.
+        require __DIR__ . '/spv_i11.php';
+        // SPV I12: Cashier/Overhandle/Petty Cash/KPI review under same Sanctum scope.
+        require __DIR__ . '/spv_i12.php';
+        // ERP UPDATE V4 I11: scoped Data Squad gateway; inside Sanctum + outlet middleware.
+        require __DIR__ . '/erp_v4_i11_spv_data_squad.php';
+        // ERP UPDATE V4 I10: SPV HR View/Create-only gateway within Sanctum outlet middleware.
+        require __DIR__ . '/spv_i10_hr.php';
+        // S05: separate SPV absence approval permissions and outlet-authorized gateway.
+        require __DIR__ . '/spv_s05_attendance_approval.php';
+
+        // ERP PURCHASING V2 / I20: activate the I04-I17 API route files already
+        // shipped by I19. Keep every endpoint inside existing v1 Sanctum,
+        // outlet_scope and outlet_timezone middleware; do not expose public routes.
+        // Preserve each iteration's controllers, transitions and policy checks.
+        foreach (range(4, 17) as $purchasingV2Iteration) {
+            $purchasingV2RouteFile = __DIR__ . '/purchasing_v2_i'
+                . str_pad((string) $purchasingV2Iteration, 2, '0', STR_PAD_LEFT) . '.php';
+            if (!is_file($purchasingV2RouteFile)) {
+                throw new \RuntimeException('Purchasing V2 I20: missing route file '
+                    . basename($purchasingV2RouteFile));
+            }
+            require $purchasingV2RouteFile;
+        }
+        // SOT I09: chamber-bound My Submissions and approval navigation.
+        require __DIR__ . '/purchasing_v2_sot_i09.php';
+// I21 admin correction; remains inside Sanctum, outlet_scope and timezone.
+        require __DIR__ . '/purchasing_v2_i21_admin_override.php';
+        // ERP V8 I03: read-only Executive approval pairs, behind existing Sanctum/outlet scope.
+        require __DIR__ . '/erp_v8_i03_executive_context.php';
+
         /**
          * AUTH (me, logout)
          */
         Route::prefix('auth')->group(function () {
             Route::post('/logout', [AuthController::class, 'logout']);
             Route::put('/change-password', [AuthController::class, 'changePassword']);
-            Route::get('/me', [AuthController::class, 'me'])
-                ->middleware('permission:auth.me');
+            // ERP-PERMISSION-V1-I03: self-session hydration requires auth:sanctum
+            // (inherited from this group), not an extra Spatie grant that may drift.
+            // This endpoint returns only the authenticated user's own snapshot.
+            Route::get('/me', [AuthController::class, 'me']);
             Route::get('/pos-provision-payload', [AuthController::class, 'posProvisionPayload']);
             Route::post('/pos-device-bind', [AuthController::class, 'posDeviceBind']);
         });
@@ -200,7 +237,7 @@ Route::prefix('v1')->group(function () {
          * SALES
          */
         Route::get('/sales', [SalesController::class, 'index'])
-            ->middleware('permission:sale.view');
+            ->middleware('permission_or_snapshot:sale.view');
 
         Route::get('/finance/sales-collected', [SalesCollectedController::class, 'index'])
             ->middleware(['report_observe', 'permission:sale.view']);
@@ -223,7 +260,8 @@ Route::prefix('v1')->group(function () {
         Route::get('/finance/sales-summary', [SalesSummaryController::class, 'index'])
             ->middleware(['report_observe', 'permission:sale.view']);
 
-        Route::get('/sales/{id}', [SalesController::class, 'show']);
+        Route::get('/sales/{id}', [SalesController::class, 'show'])
+            ->middleware('permission_or_snapshot:sale.view,pos.checkout');
 
         // Patch-8 (extra): Admin cancel bill and confirm delete
         Route::post('/sales/{id}/cancel', [SalesController::class, 'cancel'])
@@ -305,16 +343,25 @@ Route::put('/outlet', [OutletController::class, 'update'])
             return ApiResponse::ok(['pong' => true], 'OK');
         })->middleware('permission:admin.access');
 
-        Route::prefix('user-management')->middleware('permission:user_management.view')->group(function () {
+        // ERP-FIX-V1-I09: read the current role+level Matrix, not stale Spatie
+        // pivots, for the Matrix administration bootstrap itself.
+        Route::prefix('user-management')->middleware(\App\Http\Middleware\ErpFixV1I09MatrixPermission::class.':user_management.view')->group(function () {
             Route::get('/overview', [UserManagementController::class, 'overview']);
 
-            Route::middleware('permission:user_management.edit')->group(function () {
+            Route::middleware(\App\Http\Middleware\ErpFixV1I09MatrixPermission::class.':user_management.edit')->group(function () {
                 Route::post('/roles', [UserManagementController::class, 'storeRole']);
                 Route::put('/roles/{id}', [UserManagementController::class, 'updateRole']);
                 Route::post('/levels', [UserManagementController::class, 'storeLevel']);
                 Route::put('/levels/{id}', [UserManagementController::class, 'updateLevel']);
                 Route::post('/users', [UserManagementController::class, 'storeUser']);
+                // ERP-PD-FIX-V1-I10: read-only guarded role-pivot preflight.
+                // Existing UM Matrix View+Edit gates remain mandatory; no mutation endpoint.
+                Route::get('/users/{userId}/role-pivot-preflight',
+                    [\App\Http\Controllers\Api\V1\ErpPdFixV1I10RolePivotPreflightController::class, '__invoke']);
                 Route::put('/users/{userId}/access', [UserManagementController::class, 'updateUserAccess']);
+                // ERP-PD-FIX-V1-I18: guarded role migration route; inherits UM Matrix View+Edit and Sanctum.
+                Route::get('/users/{userId}/i18-role-guard', [\App\Http\Controllers\Api\V1\ErpPdFixV1I18GuardedReassignmentController::class, 'preflight']);
+                Route::post('/users/{userId}/i18-role-guard', [\App\Http\Controllers\Api\V1\ErpPdFixV1I18GuardedReassignmentController::class, 'apply']);
                 Route::put('/users/bulk-access', [UserManagementController::class, 'bulkUpdateUserAccess']);
                 Route::put('/users/{userId}/stakeholder-observer-scope', [UserManagementController::class, 'updateStakeholderObserverScope']);
                 Route::put('/users/{userId}/profile', [UserManagementController::class, 'updateUserProfile']);

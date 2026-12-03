@@ -35,6 +35,7 @@ class FinanceOverviewController extends Controller
 
     private function okCached($request, string $namespace, array $params, callable $callback, ?array $reportingSource = null)
     {
+        if ($request->boolean('filters_only')) return ApiResponse::ok($callback(), 'OK');
         $userId = (string) ($request->user()?->getAuthIdentifier() ?? '');
         $payload = $reportingSource !== null
             ? AnalyticsResponseCache::rememberReporting($namespace, $params, $reportingSource, $callback, $userId)
@@ -46,10 +47,12 @@ class FinanceOverviewController extends Controller
     public function index(ListFinanceOverviewRequest $request)
     {
         $validated = $request->validated();
+        // ERP V10 I16: cached reports change when payment catalog, outlet assignment, or PT mapping changes.
+        $validated['__v10_i16_catalog_revision'] = app(\App\Services\Finance\V10\I16PaymentOverviewService::class)->catalogRevision();
 
         $reportingSource = null;
         if (! $request->boolean('filters_only')) {
-            $readFilter = FinanceOutletFilter::resolve((string) ($validated['outlet_filter'] ?? FinanceOutletFilter::FILTER_ALL));
+            $readFilter = app(\App\Services\Finance\V10\I16PaymentOverviewService::class)->scope((string) ($validated['outlet_filter'] ?? FinanceOutletFilter::FILTER_ALL));
             $readOutletIds = array_values(array_unique(array_map('strval', $readFilter['outlet_ids'] ?? [])));
             $reportingSource = $this->hotWindowReadService->readContractStatus(
                 $readOutletIds,
@@ -73,7 +76,7 @@ class FinanceOverviewController extends Controller
             $v = $validated;
             $isExport = filter_var($v['export'] ?? false, FILTER_VALIDATE_BOOLEAN);
 
-            $outletFilter = FinanceOutletFilter::resolve((string) ($v['outlet_filter'] ?? FinanceOutletFilter::FILTER_ALL));
+            $outletFilter = app(\App\Services\Finance\V10\I16PaymentOverviewService::class)->scope((string) ($v['outlet_filter'] ?? FinanceOutletFilter::FILTER_ALL));
             $timezone = $outletFilter['timezone'];
             $outletIds = array_values(array_unique(array_map('strval', $outletFilter['outlet_ids'] ?? [])));
 
@@ -101,7 +104,7 @@ class FinanceOverviewController extends Controller
                     ],
                     'filter_options' => [
                         'outlet_filters' => $outletFilter['options'],
-                        'payment_method_columns' => $this->paymentColumnDefinitions(),
+                        'payment_method_columns' => $this->paymentColumnDefinitions([], $outletIds),
                     ],
                     'meta' => [
                         'timezone' => $timezone,
@@ -131,7 +134,7 @@ class FinanceOverviewController extends Controller
                     ],
                     'filter_options' => [
                         'outlet_filters' => $outletFilter['options'],
-                        'payment_method_columns' => $this->paymentColumnDefinitions(),
+                        'payment_method_columns' => $this->paymentColumnDefinitions([], $outletIds),
                     ],
                     'meta' => [
                         'timezone' => $timezone,
@@ -149,6 +152,7 @@ class FinanceOverviewController extends Controller
             $summaryRow = $this->hotWindowReadService
                 ->salesSummaryQuery($outletIds, $v['date_from'] ?? null, $v['date_to'] ?? null, $timezone)
                 ->selectRaw('COALESCE(SUM(rdss.subtotal_sales), 0) as gross_sales')
+                ->selectRaw('COALESCE(SUM(rdss.grand_sales), 0) as grand_sales_for_i16_reconciliation')
                 ->selectRaw('COALESCE(SUM(rdss.marked_subtotal_sales), 0) as marking_gross_sales')
                 ->selectRaw('COALESCE(SUM(rdss.tax_total), 0) as total_tax')
                 ->selectRaw('COALESCE(SUM(rdss.discount_total), 0) as total_discount')
@@ -166,7 +170,7 @@ class FinanceOverviewController extends Controller
             // I05: columns are no longer limited to a hard-coded payment list.
             // Keep legacy keys for compatibility, then add every active/new method
             // (and historical method found in the summary rows) deterministically.
-            $paymentColumns = $this->paymentColumnDefinitions($paymentRows);
+            $paymentColumns = $this->paymentColumnDefinitions($paymentRows, $outletIds);
 
             $outletAccumulator = [];
             $outlets = DB::table('outlets')
@@ -247,6 +251,9 @@ class FinanceOverviewController extends Controller
             ];
 
             $payload = $this->financeNetReadService->applyToFinanceOverviewPayload($payload, $netAdjustments);
+            $payload = app(\App\Services\Finance\V10\I16PaymentOverviewService::class)->annotate(
+                $payload, (int) round((float) ($summaryRow->grand_sales_for_i16_reconciliation ?? 0)), $netAdjustments, $outletIds
+            );
 
             if ($isExport) {
                 $payload['export'] = [
@@ -260,71 +267,14 @@ class FinanceOverviewController extends Controller
         }, $reportingSource);
     }
 
-    private function paymentColumnDefinitions(iterable $paymentRows = []): array
+    private function paymentColumnDefinitions(iterable $paymentRows = [], array $outletIds = []): array
     {
-        $columns = [];
-        foreach (self::LEGACY_PAYMENT_BUCKETS as $key => $label) {
-            $columns[$key] = ['key' => $key, 'label' => $label];
-        }
-
-        $masterRows = DB::table('payment_methods')
-            ->whereNull('deleted_at')
-            ->where('is_active', true)
-            ->orderBy('sort_order')
-            ->orderBy('name')
-            ->get(['name', 'type']);
-
-        foreach ([$masterRows, collect($paymentRows)] as $rows) {
-            foreach ($rows as $row) {
-                $name = trim((string) ($row->payment_method_name ?? $row->name ?? ''));
-                $type = trim((string) ($row->payment_method_type ?? $row->type ?? ''));
-                if ($name === '' && $type === '') {
-                    continue;
-                }
-
-                $key = $this->paymentColumnKey($name, $type);
-                if (! isset($columns[$key])) {
-                    $columns[$key] = [
-                        'key' => $key,
-                        'label' => $name !== '' ? $name : ($type !== '' ? $type : 'Payment'),
-                    ];
-                }
-            }
-        }
-
-        return array_values($columns);
+        return app(\App\Services\Finance\V10\I16PaymentOverviewService::class)->columns($paymentRows, $outletIds);
     }
 
     private function paymentColumnKey(string $name, string $type): string
     {
-        $legacy = $this->bucketKeyForPayment($name, $type);
-        if ($legacy !== null) {
-            return $legacy;
-        }
-
-        $identity = mb_strtolower(trim($name)) . '|' . mb_strtolower(trim($type));
-
-        return 'pm_' . substr(sha1($identity), 0, 12);
-    }
-
-    private function bucketKeyForPayment(string $name, string $type): ?string
-    {
-        $normalizedName = mb_strtolower(trim($name));
-        $normalizedType = mb_strtolower(trim($type));
-
-        return match (true) {
-            in_array($normalizedName, ['tunai', 'cash'], true) || $normalizedType === 'cash' => 'cash',
-            $normalizedName === 'qris bca' => 'qris_bca',
-            $normalizedName === 'edc bca' => 'edc_bca',
-            in_array($normalizedName, ['tf bca', 'transfer bca'], true) => 'tf_bca',
-            $normalizedName === 'qris bri' => 'qris_bri',
-            $normalizedName === 'edc bri' => 'edc_bri',
-            in_array($normalizedName, ['tf bri', 'transfer bri'], true) => 'tf_bri',
-            $normalizedName === 'gofood' => 'gofood',
-            $normalizedName === 'grabfood' => 'grabfood',
-            str_contains($normalizedName, 'debit') || str_contains($normalizedName, 'card') || str_contains($normalizedName, 'credit') => 'debit_card',
-            default => null,
-        };
+        return \App\Services\Finance\V10\I16PaymentOverviewService::bucketKey($name, $type);
     }
 
     private function buildFilename(string $label, string $dateFrom, string $dateTo): string

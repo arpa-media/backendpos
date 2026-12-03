@@ -25,6 +25,7 @@ final class FinanceJournalService
 
     public function createDraft(array $header, array $lines, ?string $userId): string
     {
+        app(FinanceF15ALocalGpWriterService::class)->assertNoLegacyJournalWriter();
         $this->assertGeneralPostingCaller('create journal draft');
         $sourceType = strtoupper(trim((string) ($header['source_type'] ?? 'GENERAL')));
         if ($sourceType !== 'GENERAL') {
@@ -83,6 +84,7 @@ final class FinanceJournalService
 
     public function post(string $id, ?string $userId): void
     {
+        app(FinanceF15ALocalGpWriterService::class)->assertNoLegacyJournalWriter();
         $this->assertGeneralPostingCaller('post journal');
         DB::transaction(function () use ($id, $userId): void {
             $entry = DB::table('finance_journal_entries')->where('id', $id)->lockForUpdate()->first();
@@ -118,6 +120,7 @@ final class FinanceJournalService
 
     public function reverse(string $id, string $reversalDate, ?string $reason, ?string $userId): string
     {
+        app(FinanceF15ALocalGpWriterService::class)->assertNoLegacyJournalWriter();
         $this->assertGeneralPostingCaller('reverse journal');
         return DB::transaction(function () use ($id, $reversalDate, $reason, $userId): string {
             $entry = DB::table('finance_journal_entries')->where('id', $id)->lockForUpdate()->first();

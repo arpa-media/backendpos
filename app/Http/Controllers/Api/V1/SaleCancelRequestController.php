@@ -112,6 +112,10 @@ class SaleCancelRequestController extends Controller
         }
 
         $sale = $req->sale;
+        if ($sale && \App\Support\VersionedVoidV4::isV4($sale)) {
+            app(SaleAdjustmentService::class)->applyVersionedVoid($req, $user);
+            return;
+        }
         if (! $sale || (string) $sale->status !== SaleStatuses::PAID) {
             return;
         }
@@ -327,6 +331,8 @@ class SaleCancelRequestController extends Controller
         }
 
         $req = DB::transaction(function () use ($sale, $user, $validated, $autoApprove) {
+            $sale = Sale::query()->lockForUpdate()->findOrFail($sale->id);
+            if ((string) $sale->status !== SaleStatuses::PAID) throw \Illuminate\Validation\ValidationException::withMessages(['sale'=>['Sale is no longer PAID.']]);
             $existing = SaleCancelRequest::query()
                 ->with('sale')
                 ->where('sale_id', $sale->id)
@@ -408,6 +414,12 @@ class SaleCancelRequestController extends Controller
         }
 
         $req = DB::transaction(function () use ($sale, $user, $validated, $voidItems, $autoApprove) {
+            $sale = Sale::query()->lockForUpdate()->findOrFail($sale->id);
+            if ((string) $sale->status !== SaleStatuses::PAID) throw \Illuminate\Validation\ValidationException::withMessages(['sale'=>['Sale is no longer PAID.']]);
+            if (\App\Support\VersionedVoidV4::isV4($sale)) {
+                $sale->load('items');
+                \App\Support\VersionedVoidV4::plan($sale,$sale->items,$voidItems);
+            }
             $existing = SaleCancelRequest::query()
                 ->with('sale')
                 ->where('sale_id', $sale->id)
@@ -571,6 +583,12 @@ class SaleCancelRequestController extends Controller
         $decision = strtoupper((string) $validated['decision']);
 
         $req = DB::transaction(function () use ($req, $decision, $validated, $user) {
+            $lockedSale = Sale::query()->lockForUpdate()->findOrFail($req->sale_id);
+            $req = SaleCancelRequest::query()->lockForUpdate()->findOrFail($req->id);
+            if ($req->status !== SaleCancelRequest::STATUS_PENDING) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['request'=>['Request already decided.']]);
+            }
+            $req->setRelation('sale',$lockedSale);
             $req->decided_by_user_id = (string) $user->id;
             $req->decided_by_name = $user->name;
             $req->decided_at = now();
@@ -694,6 +712,12 @@ class SaleCancelRequestController extends Controller
         }
 
         $req = DB::transaction(function () use ($req, $validated, $user) {
+            $lockedSale = Sale::query()->lockForUpdate()->findOrFail($req->sale_id);
+            $req = SaleCancelRequest::query()->lockForUpdate()->findOrFail($req->id);
+            if ($req->status !== SaleCancelRequest::STATUS_PENDING) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['request'=>['Request already decided.']]);
+            }
+            $req->setRelation('sale',$lockedSale);
             $req->decided_by_user_id = (string) $user->id;
             $req->decided_by_name = $user->name;
             $req->decided_at = now();

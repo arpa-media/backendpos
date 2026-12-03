@@ -40,6 +40,7 @@ class SaleResource extends JsonResource
 
         $payload = [
             'id' => (string) $s->id,
+            'client_sync_id' => $s->client_sync_id !== null ? (string) $s->client_sync_id : null,
             'outlet_id' => (string) $s->outlet_id,
             'cashier_id' => (string) $s->cashier_id,
             'cashier_name' => (string) ($s->cashier_name ?? ''),
@@ -56,6 +57,7 @@ class SaleResource extends JsonResource
             'printed_cashier_name' => ($s->printed_cashier_name ?? null) ? (string) $s->printed_cashier_name : (string) ($s->cashier_name ?? ''),
             'printed_at' => optional($s->printed_at)->toISOString(),
             'channel' => (string) $s->channel,
+            'pricing_rule_version' => $s->pricing_rule_version,
             'online_order_source' => $s->online_order_source ? (string) $s->online_order_source : null,
             'channels' => $channelsInSale,
             'status' => (string) $s->status,

@@ -181,13 +181,21 @@ final class FinanceGeneralPostingService
         DB::transaction(function () use ($id, $data, $userId): void {
             $g = $this->posting($id, true);
             if ((string) $g->status !== 'DRAFT') throw new InvalidArgumentException('Unpost General Posting terlebih dahulu sebelum koreksi.');
-            if (! $this->isSnapshot($g)) throw new InvalidArgumentException('Koreksi line-level digunakan untuk posting snapshot AUTO/MANUAL. Posting template dapat diedit dari form draft.');
-            if (! $g->reopened_at && ! DB::table('finance_general_posting_journals')->where('general_posting_id', $id)->exists()) {
-                throw new InvalidArgumentException('Koreksi snapshot hanya tersedia setelah General Posting pernah dipost/unpost.');
+            if (($this->decode($g->metadata)['posting_mode'] ?? '') === 'V11_NATIVE_SNAPSHOT') {
+                throw new InvalidArgumentException('HF03-A: koreksi baris V11 melalui Finance ditahan sampai editor V11 HF03-B siap.');
             }
-
+            // I10: ALL drafts (template or snapshot, even before first post) can be corrected.
+            if (!empty($data['expected_fingerprint']) && !hash_equals((string)$g->source_fingerprint,(string)$data['expected_fingerprint'])) {
+                throw new InvalidArgumentException('Draft berubah sejak dibuka. Muat ulang detail sebelum mengedit.');
+            }
             $lines = $this->snapshotLines((array) ($data['lines'] ?? []));
             $meta = $this->decode($g->metadata);
+            if (isset($meta['v11_i10'])) {
+                $meta['v11_i10']['v11_lines'] = app(\App\Services\ErpV11\I10GeneralPostingBridgeService::class)
+                    ->v11LinesFromLegacy((string)$g->company_code,$lines);
+            }
+            // Freeze template as an explicit snapshot when edited. No silent re-evaluation.
+            $meta['posting_mode'] = 'SNAPSHOT';
             $history = is_array($meta['corrections'] ?? null) ? $meta['corrections'] : [];
             $history[] = [
                 'reason' => trim((string) ($data['reason'] ?? '')),
@@ -278,6 +286,13 @@ final class FinanceGeneralPostingService
      */
     public function stageSystem(array $data,array $lines,?string $userId,bool $autoPost=true): array
     {
+        // F12-D: legacy caller-requested AUTO POST cannot bypass the certified
+        // PT V11 single-writer gate. Reject BEFORE creating even a GP header.
+        // Explicit legacy DRAFT-only callers remain unchanged for historical
+        // compatibility; do not interpret those drafts as posted PT ledger.
+        if ($autoPost) {
+            throw new InvalidArgumentException('F12-D SAFE STOP: legacy auto-post Finance dinonaktifkan. Gunakan GP native CoA V11 DRAFT dan tunggu cutover resmi.');
+        }
         $id=DB::transaction(function()use($data,$lines,$userId):string{
             $sourceKey=trim((string)($data['source_key']??''));
             if($sourceKey===''||strlen($sourceKey)>150)throw new InvalidArgumentException('AUTO General Posting membutuhkan source_key maksimal 150 karakter.');
@@ -318,6 +333,10 @@ final class FinanceGeneralPostingService
             ];
             if($existing){
                 if($existing->status!=='DRAFT')throw new InvalidArgumentException('AUTO General Posting existing tidak berada pada status DRAFT/POSTED.');
+                // I10: a human-corrected draft must never be overwritten by automatic restaging.
+                if (!empty($this->decode($existing->metadata)['manual_correction'])) {
+                    throw new InvalidArgumentException('Draft memiliki manual override. Perubahan sumber tidak boleh menimpa koreksi Finance.');
+                }
                 DB::table('finance_general_postings')->where('id',$rowId)->update($payload);
             }else{
                 DB::table('finance_general_postings')->insert($payload+[
@@ -330,9 +349,170 @@ final class FinanceGeneralPostingService
             return $rowId;
         },3);
 
-        if(!$autoPost){return ['general_posting_id'=>$id,'status'=>(string)DB::table('finance_general_postings')->where('id',$id)->value('status')];}
-        $posted=$this->postOne($id,$userId);
-        return ['general_posting_id'=>$id]+$posted;
+        return ['general_posting_id'=>$id,'status'=>(string)DB::table('finance_general_postings')->where('id',$id)->value('status')];
+    }
+
+    /**
+     * DRAFT-only PT V11 snapshot, without legacy CoA resolution or GL writes.
+     * Source identity is restricted to Purchasing I20-B/C/D, F06 Sales Recon,
+     * F07 Settlement, F10 HPP, F11 Shopping, F12-B Treasury/Petty,
+     * or F12-C manually reviewed journal DRAFT.
+     * Never an active PT/GL writer.
+     */
+    public function stageNativeV11System(array $data, array $lines, ?string $userId): array
+    {
+        return DB::transaction(function () use ($data, $lines, $userId): array {
+            $key = trim((string) ($data['source_key'] ?? ''));
+            $identity = trim((string) ($data['source_identity'] ?? ''));
+            $isPurchasing = (bool) preg_match('/^ERP_RA_I20[B-D]:[A-Z_]+:/', $identity);
+            $isSalesF06 = (bool) preg_match('/^ERP_F06_I11:RECON:[0-9A-HJKMNP-TV-Z]{26}:(MARKING|UNMARKING)$/D', $identity);
+            $isSettlementF07 = (bool) preg_match('/^ERP_F07_I12:SETTLEMENT:[0-9A-HJKMNP-TV-Z]{26}$/D', $identity);
+            $isHppF10 = (bool) preg_match('/^ERP_F10_I17:(COGS|VARIANCE|SPOIL):[0-9A-HJKMNP-TV-Z]{26}$/D', $identity);
+            $isShoppingF11 = (bool) preg_match('/^ERP_F11_I16:GR_ACCRUAL:[0-9A-HJKMNP-TV-Z]{26}$/D', $identity);
+            $isTreasuryF12B = (bool) preg_match('/^ERP_F12B_TREASURY:[0-9A-HJKMNP-TV-Z]{26}$/D', $identity);
+            $isPettyF12B = (bool) preg_match('/^ERP_F12B_PETTY:(TOPUP|EXPENSE):[0-9A-HJKMNP-TV-Z]{26}$/D', $identity);
+            $isManualF12C = (bool) preg_match('/^ERP_F12C_MANUAL:(MANUAL|TAX|OPERATIONAL):[0-9a-f]{64}$/D', $identity);
+            $isPayrollHf03 = (bool) preg_match('/^ERP_F15A_HF03_I13:(ACCRUAL|PAYMENT):[0-9A-HJKMNP-TV-Z]{26}$/D', $identity);
+            $isFundHf03 = (bool) preg_match('/^ERP_F15A_HF03_I14:(ADVANCE|SHORTFALL_ADVANCE|SURPLUS_REFUND|REALIZATION|REIMBURSE_AP|REIMBURSE_PAY):[0-9A-HJKMNP-TV-Z]{26}$/D', $identity);
+            if (($isPayrollHf03 || $isFundHf03) && !app(FinanceF15ALocalGpWriterService::class)->laneStatus()['payroll_purchasing_domain_enabled']) {
+                throw new InvalidArgumentException('Native I13/I14 HF03 hanya boleh dibuat melalui opt-in lokal terpisah.');
+            }
+            if (!str_starts_with($key, 'ERP11:') || strlen($key) > 150 || (!$isPurchasing && !$isSalesF06 && !$isSettlementF07 && !$isHppF10 && !$isShoppingF11 && !$isTreasuryF12B && !$isPettyF12B && !$isManualF12C && !$isPayrollHf03 && !$isFundHf03)) {
+                throw new InvalidArgumentException('Identitas source native V11 tidak diizinkan.');
+            }
+            $company = strtoupper(trim((string) ($data['company_code'] ?? '')));
+            if (!in_array($company, ['BKJB', 'MDMF'], true)) {
+                throw new InvalidArgumentException('HF03-A hanya untuk BKJB/MDMF.');
+            }
+            $outlet = $this->nullable($data['outlet_id'] ?? null);
+            $scope = $this->scopeResolver->resolve($company, $outlet);
+            $normalized = $this->nativeV11Lines($scope['company_code'], $lines);
+            // F03: one ACID transaction freezes real V11 account identity and
+            // every debit/credit line before the GP header is committed.
+            // The PHP service deliberately does not expose a POST writer.
+            $f03 = app(FinanceF03V11GpDraftSnapshotService::class);
+            // nativeV11Lines validates exact money, but returns float for older
+            // previews. Preserve the ORIGINAL decimal source for the accounting
+            // snapshot and GP amount: never reconstruct cents from a float.
+            $precise = array_map(static fn (array $line, int $index): array => array_replace($line, [
+                'debit' => (string) ($lines[$index]['debit'] ?? '0'),
+                'credit' => (string) ($lines[$index]['credit'] ?? '0'),
+            ]), $normalized, array_keys($normalized));
+            $prepared = $f03->prepare($scope['company_code'], $precise);
+            $amount = $prepared['total_debit'];
+            if ($amount === '0.00') throw new InvalidArgumentException('Total debit V11 harus positif.');
+            $template = $this->systemTemplate();
+            $marking = $this->marking($data['marking'] ?? 'UNMARKING');
+            $sourceCode = $this->systemSourceCode($data['source_code'] ?? '');
+            if ($isSalesF06 && ($sourceCode !== 'ERP11_PENJUALAN'
+                || strtoupper((string) ($data['source_module'] ?? '')) !== 'PENJUALAN'
+                || $key !== 'ERP11:'.$company.':'.($outlet ?: 'PT').':PENJUALAN:'.hash('sha256', $identity))) {
+                throw new InvalidArgumentException('Source F06 tidak cocok dengan identitas Reconciliation.');
+            }
+            if ($isSettlementF07 && ($sourceCode !== 'ERP11_SETTLEMENT'
+                || strtoupper((string) ($data['source_module'] ?? '')) !== 'SETTLEMENT'
+                || $key !== 'ERP11:'.$company.':'.($outlet ?: 'PT').':SETTLEMENT:'.hash('sha256', $identity))) {
+                throw new InvalidArgumentException('Source F07 tidak cocok dengan identitas Bank Settlement.');
+            }
+            if ($isHppF10 && ($sourceCode !== 'ERP11_HPP' || !$outlet
+                || strtoupper((string) ($data['source_module'] ?? '')) !== 'HPP'
+                || $key !== 'ERP11:'.$company.':'.$outlet.':HPP:'.hash('sha256', $identity))) {
+                throw new InvalidArgumentException('Source F10 tidak cocok dengan identitas HPP tervalidasi.');
+            }
+            if ($isShoppingF11 && ($sourceCode !== 'ERP11_OUTLET_SHOP' || !$outlet
+                || strtoupper((string) ($data['source_module'] ?? '')) !== 'OUTLET_SHOPPING'
+                || $key !== 'ERP11:'.$company.':'.$outlet.':OUTLET_SHOPPING:'.hash('sha256', $identity))) {
+                throw new InvalidArgumentException('Source F11 tidak cocok dengan bukti GR Outlet Shopping.');
+            }
+            if ($isTreasuryF12B && ($sourceCode !== 'ERP11_TREASURY' || $outlet !== null
+                || strtoupper((string) ($data['source_module'] ?? '')) !== 'TREASURY'
+                || $key !== 'ERP11:'.$company.':PT:TREASURY:'.hash('sha256', $identity))) {
+                throw new InvalidArgumentException('Source F12-B Treasury tidak cocok dengan dokumen PT.');
+            }
+            if ($isPettyF12B && ($sourceCode !== 'ERP11_PETTY_CASH' || !$outlet
+                || strtoupper((string) ($data['source_module'] ?? '')) !== 'PETTY_CASH'
+                || $key !== 'ERP11:'.$company.':'.$outlet.':PETTY_CASH:'.hash('sha256', $identity))) {
+                throw new InvalidArgumentException('Source F12-B Petty Cash tidak cocok dengan Expense Report outlet.');
+            }
+            if ($isManualF12C && ($sourceCode !== 'ERP11_MANUAL'
+                || strtoupper((string) ($data['source_module'] ?? '')) !== 'MANUAL_JOURNAL'
+                || $key !== 'ERP11:'.$company.':'.($outlet ?: 'PT').':MANUAL:'.hash('sha256', $identity)
+                || ($data['metadata']['purpose'] ?? '') !== explode(':', $identity)[1])) {
+                throw new InvalidArgumentException('Source F12-C Manual/Tax/Operational tidak sesuai identitas jurnal.');
+            }
+            if (($isPayrollHf03 || $isFundHf03) && (
+                $sourceCode !== ($isPayrollHf03 ? 'ERP11_PAYROLL' : 'ERP11_BIAYA')
+                || strtoupper((string) ($data['source_module'] ?? '')) !== ($isPayrollHf03 ? 'PAYROLL' : 'BIAYA')
+                || $key !== 'ERP11:'.$company.':'.($outlet ?: 'PT').':'.($isPayrollHf03 ? 'PAYROLL' : 'BIAYA').':'.hash('sha256', $identity)
+                || (string) ($data['metadata']['f15a_hf03']['source_identity'] ?? '') !== $identity
+            )) {
+                throw new InvalidArgumentException('Source HF03 harus berasal dari event I13/I14 dengan identitas dan PT yang identik.');
+            }
+            $description = trim((string) ($data['description'] ?? ''));
+            if ($description === '') throw new InvalidArgumentException('Deskripsi Purchasing wajib diisi.');
+            $date = (string) ($data['business_date'] ?? '');
+            $journalDate = (string) ($data['journal_date'] ?? $date);
+            foreach ([$date, $journalDate] as $value) {
+                if (!preg_match('/^\d{4}-\d{2}-\d{2}$/D', $value)) {
+                    throw new InvalidArgumentException('Tanggal GP V11 tidak valid.');
+                }
+            }
+            $meta = (array) ($data['metadata'] ?? []);
+            $meta['posting_origin'] = 'AUTO';
+            $meta['posting_mode'] = 'V11_NATIVE_SNAPSHOT';
+            $meta['source_module'] = strtoupper((string) ($data['source_module'] ?? ''));
+            $meta['source_identity'] = $identity;
+            $meta['snapshot_lines'] = $normalized;
+            $meta['v11_native'] = 'HF03A_DRAFT_ONLY';
+            $meta['f03_snapshot_sha256'] = $prepared['snapshot_sha256'];
+
+            // Retrying the same event cannot duplicate a GP. An exact replay
+            // returns the existing DRAFT; changed evidence fails closed.
+            $existing = DB::table('finance_general_postings')
+                ->where('source_key', $key)->lockForUpdate()->first();
+            if ($existing) {
+                $sameContext = (string) $existing->company_code === $scope['company_code']
+                    && (string) ($existing->outlet_id ?? '') === (string) ($outlet ?? '')
+                    && (string) $existing->source_code === $sourceCode
+                    && (string) $existing->template_id === (string) $template->id
+                    && (string) $existing->marking === $marking
+                    && (string) $existing->business_date === $date
+                    && (string) $existing->journal_date === $journalDate
+                    && (string) $existing->description === $description
+                    && (string) ($existing->reference_no ?? '') === (string) ($this->nullable($data['reference_no'] ?? null) ?? '')
+                    && (string) $existing->amount === $prepared['total_debit']
+                    && hash_equals((string) $existing->source_fingerprint, $this->fingerprint($existing, $template));
+                if (!$sameContext || !$f03->isExactReplay($existing, $key, $identity, $prepared)) {
+                    throw new InvalidArgumentException('F03: source_key pernah dipakai dengan isi/status berbeda; tidak boleh ditimpa.');
+                }
+                return ['general_posting_id' => (string) $existing->id, 'status' => 'DRAFT', 'idempotent' => true];
+            }
+            $id = (string) Str::ulid();
+            DB::table('finance_general_postings')->insert([
+                'id' => $id, 'posting_no' => $this->postingNo($date, $id),
+                'source_key' => $key, 'source_code' => $sourceCode,
+                'reference_no' => $this->nullable($data['reference_no'] ?? null),
+                'company_code' => $scope['company_code'], 'outlet_id' => $outlet,
+                'marking' => $marking, 'template_id' => $template->id,
+                'business_date' => $date, 'journal_date' => $journalDate,
+                'description' => $description, 'amount' => $amount, 'subtotal' => $amount,
+                'tax' => 0, 'discount' => 0, 'rounding' => 0, 'mdr' => 0,
+                'admin_fee' => 0, 'payable' => $amount,
+                'metadata' => json_encode($meta, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                'source_fingerprint' => 'PENDING', 'status' => 'DRAFT',
+                'posting_version' => 0, 'created_by_user_id' => $userId,
+                'updated_by_user_id' => $userId, 'created_at' => now(), 'updated_at' => now(),
+            ]);
+            $record = $this->posting($id);
+            $fingerprint = $this->fingerprint($record, $template);
+            DB::table('finance_general_postings')->where('id', $id)->update([
+                'source_fingerprint' => $fingerprint,
+                'updated_at' => now(),
+            ]);
+            // Failure here rolls back BOTH the GP header and all F03 lines.
+            $f03->record($id, $key, $identity, $fingerprint, $prepared);
+            return ['general_posting_id' => $id, 'status' => 'DRAFT', 'idempotent' => false];
+        }, 3);
     }
 
     /** Adopt a legacy direct-to-GL journal without creating a duplicate GL entry. */
@@ -383,7 +563,24 @@ final class FinanceGeneralPostingService
         if(!$g)throw new InvalidArgumentException('General Posting tidak ditemukan.');
         $result=$this->decorate((array)$g);$result['preview']=null;$result['preview_error']=null;
         try{$result['preview']=$this->previewOne($id);}catch(Throwable $e){$result['preview_error']=$e->getMessage();}
-        $result['journals']=DB::table('finance_general_posting_journals')->where('general_posting_id',$id)->orderByDesc('posting_version')->get()->map(fn($r)=>(array)$r)->all();
+        $history=DB::table('finance_general_posting_journals')->where('general_posting_id',$id)
+            ->get()->map(fn($r)=>(array)$r+['ledger_system'=>'LEGACY'])->all();
+        if (Schema::hasTable('finance_pt_general_posting_links')) {
+            $ptHistory=DB::table('finance_pt_general_posting_links as l')
+                ->join('finance_pt_journal_entries as j',function($join):void {
+                    $join->on('j.company_code','=','l.company_code')
+                        ->on('j.id','=','l.journal_entry_id');
+                })
+                ->leftJoin('finance_pt_journal_entries as r',function($join):void {
+                    $join->on('r.company_code','=','j.company_code')
+                        ->on('r.id','=','j.reversal_journal_id');
+                })->where('l.general_posting_id',$id)->where('l.company_code',$g->company_code)
+                ->get(['l.id','l.posting_version','l.journal_entry_id','j.journal_no',
+                    'j.reversal_journal_id','r.journal_no as reversal_journal_no','j.posted_at']);
+            foreach($ptHistory as $row) $history[]=(array)$row+['ledger_system'=>'PT_V11'];
+        }
+        usort($history,static fn(array $a,array $b):int=>(int)$b['posting_version']<=>(int)$a['posting_version']);
+        $result['journals']=$history;
         return $result;
     }
 
@@ -399,6 +596,24 @@ final class FinanceGeneralPostingService
     public function previewOne(string $id): array
     {
         $g=$this->posting($id);$template=$this->generalTemplate((string)$g->template_id,(string)$g->company_code,$g->outlet_id?(string)$g->outlet_id:null,(string)$g->marking);
+        if (($this->decode($g->metadata)['posting_mode'] ?? '') === 'V11_NATIVE_SNAPSHOT') {
+            $lines = $this->nativeV11Preview((string) $g->company_code,
+                (array) ($this->decode($g->metadata)['snapshot_lines'] ?? []));
+            $debit = round((float) collect($lines)->sum('debit'), 2);
+            $credit = round((float) collect($lines)->sum('credit'), 2);
+            return ['id' => (string) $g->id, 'posting_no' => (string) $g->posting_no,
+                'source_key' => (string) $g->source_key, 'source_code' => (string) $g->source_code,
+                'business_date' => (string) $g->business_date, 'journal_date' => (string) $g->journal_date,
+                'company_code' => (string) $g->company_code,
+                'outlet_id' => $g->outlet_id ? (string) $g->outlet_id : null,
+                'marking' => (string) $g->marking,
+                'template' => ['id' => (string) $template->id, 'code' => (string) $template->code,
+                    'name' => (string) $template->name],
+                'lines' => $lines, 'total_debit' => $debit, 'total_credit' => $credit,
+                'balanced' => abs($debit - $credit) < 0.005,
+                'posting_origin' => 'AUTO', 'posting_mode' => 'V11_NATIVE_SNAPSHOT',
+                'posting_hold' => 'HF03A_V11_DRAFT_ONLY'];
+        }
         if($this->isSnapshot($g)){
             $lines=$this->snapshotPreview($this->decode($g->metadata)['snapshot_lines']??[]);
             $debit=round((float)collect($lines)->sum('debit'),2);$credit=round((float)collect($lines)->sum('credit'),2);
@@ -422,20 +637,110 @@ final class FinanceGeneralPostingService
         return ['items'=>$result,'success_count'=>collect($result)->where('ok',true)->count(),'failed_count'=>collect($result)->where('ok',false)->count()];
     }
 
-    public function postOne(string $id,?string $userId): array
+    public function postOne(string $id,?string $userId,?string $expectedFingerprint=null): array
     {
-        return DB::transaction(function()use($id,$userId):array{
+        // F15-A local opt-in is an EXCLUSIVE V11 pilot: no legacy fallback for GP.
+        // Production and all environments without the explicit flag stay unchanged.
+        $f15 = app(FinanceF15ALocalGpWriterService::class);
+        // ERP-FZ06:F15-POST-HOLD — also protects the explicit F15 local pilot entrypoint.
+        if ($f15->isActive()) {
+            $fz06 = $this->posting($id);
+            $identity = (string)($this->decode($fz06->metadata)['v11_i10']['source_identity'] ?? '');
+            if (str_starts_with($identity, 'ERP_FZ06:')
+                || (Schema::hasTable('finance_fz06_lifecycle_links')
+                    && DB::table('finance_fz06_lifecycle_links')->where('general_posting_id',$id)
+                        ->where('stage','!=','BUYER_PAYMENT_TREASURY')->exists())) {
+                throw new InvalidArgumentException('FZ06 HOLD: jurnal antar-PT menunggu sertifikasi kedua PT; POST GL ditolak.');
+            }
+            return $f15->postOne($id,$userId,$expectedFingerprint);
+        }
+        return DB::transaction(function()use($id,$userId,$expectedFingerprint):array{
             $g=$this->posting($id,true);
+            if (($this->decode($g->metadata)['posting_mode'] ?? '') === 'V11_NATIVE_SNAPSHOT') {
+                throw new InvalidArgumentException('HF03-A: V11 native GP hanya DRAFT; POST GL menunggu cutover single-writer HF03-B.');
+            }
+            if ($expectedFingerprint!==null && !hash_equals((string)$g->source_fingerprint,$expectedFingerprint)) {
+                throw new InvalidArgumentException('Versi draft berubah. Refresh halaman sebelum POST.');
+            }
             if($g->status==='POSTED'){
                 $link=DB::table('finance_general_posting_journals')->where('general_posting_id',$id)->where('posting_version',$g->posting_version)->first();
                 return ['id'=>$id,'status'=>'POSTED','posting_version'=>(int)$g->posting_version,'journal_entry_id'=>$link?->journal_entry_id,'journal_no'=>$link?->journal_no,'idempotent'=>true];
             }
             if($g->status!=='DRAFT')throw new InvalidArgumentException('Hanya General Posting DRAFT yang dapat diposting.');
+            // ERP-FZ06:STAGE-POST-HOLD — never turn an uncertified cross-PT draft into GL.
+            $fz06Identity = (string)($this->decode($g->metadata)['v11_i10']['source_identity'] ?? '');
+            if (str_starts_with($fz06Identity,'ERP_FZ06:')
+                || (Schema::hasTable('finance_fz06_lifecycle_links')
+                    && DB::table('finance_fz06_lifecycle_links')->where('general_posting_id',$id)
+                        ->where('stage','!=','BUYER_PAYMENT_TREASURY')->exists())) {
+                throw new InvalidArgumentException('FZ06 HOLD: jurnal antar-PT menunggu sertifikasi kedua PT; POST GL ditolak.');
+            }
+            // ERP-FZ05:PO-POST-HOLD — an approved PO is only an estimate, not GR evidence.
+            $fz05Identity = (string) ($this->decode($g->metadata)['v11_i10']['source_identity'] ?? '');
+            if (str_starts_with($fz05Identity, 'ERP_FZ05:STOCK_REQUEST_PO_ACCRUAL:')
+                || (Schema::hasTable('finance_fz05_purchasing_po_links')
+                    && DB::table('finance_fz05_purchasing_po_links')
+                        ->where('general_posting_id', $id)->where('source_type','STOCK_REQUEST')->exists())) {
+                throw new InvalidArgumentException('FZ05 HOLD: PO accrual masih estimasi; GL POST menunggu rekonsiliasi dispatch, GR dan sertifikasi FZ06.');
+            }
+            // ERP_RA_V1_I20E: cancelled source-linked GP cannot bypass control via General Posting.
+            if (Schema::hasTable('erp_ra_i20e_gp_controls')
+                && DB::table('erp_ra_i20e_gp_controls')->where('general_posting_id', $id)
+                    ->where('control_status', 'CANCELLED')->exists()) {
+                throw new InvalidArgumentException('Draft dibatalkan di Purchasing Posting. Pulihkan sebelum POST.');
+            }
+            // ERP-RA HF05: all Policy B drafts are non-postable pending separate HF06 signoff.
+            // Covers standard, V11 and bulk General Posting POST entrypoints.
+            $hf05Identity = (string) ($this->decode($g->metadata)['v11_i10']['source_identity'] ?? '');
+            if (str_starts_with($hf05Identity, 'ERP_RA_HF05:POLICY_B:')
+                || (Schema::hasTable('erp_ra_i11_hf05_gp_links')
+                    && DB::table('erp_ra_i11_hf05_gp_links')->where('general_posting_id', $id)->exists())) {
+                \App\Services\ErpRaV1\ErpRaV1I11Hf06bControlledPostingService::assertBatchAuthorization($g, $userId);
+            }
+                        // ERP_RA_V1_I20D: accrual adjustment, tax, clearing, shortfall/surplus and reimburse.
+            $i20dIdentity = (string) ($this->decode($g->metadata)['v11_i10']['source_identity'] ?? '');
+            if (str_starts_with($i20dIdentity, 'ERP_RA_I20D:')
+                || (Schema::hasTable('erp_ra_i20d_gp_links')
+                    && DB::table('erp_ra_i20d_gp_links')->where('general_posting_id', $id)->exists())) {
+                \App\Services\ErpRaV1\ErpRaV1I20fControlledPostingService::assertContext($g, $userId); // ERP_RA_V1_I20F gate 3
+            }
+            // ERP_RA_V1_I20C: payment is a DRAFT pending independent bank/period/GL gate.
+            $i20cIdentity = (string) ($this->decode($g->metadata)['v11_i10']['source_identity'] ?? '');
+            if (str_starts_with($i20cIdentity, 'ERP_RA_I20C:')
+                || (Schema::hasTable('erp_ra_i20c_transfer_gp_links')
+                    && DB::table('erp_ra_i20c_transfer_gp_links')->where('general_posting_id', $id)->exists())) {
+                \App\Services\ErpRaV1\ErpRaV1I20fControlledPostingService::assertContext($g, $userId); // ERP_RA_V1_I20F gate 2
+            }
+            // ERP_RA_V1_I20B: PO issuance creates an estimate DRAFT, not earned cost.
+            $i20bIdentity = (string) ($this->decode($g->metadata)['v11_i10']['source_identity'] ?? '');
+            if (str_starts_with($i20bIdentity, 'ERP_RA_I20B:PO_ACCRUAL:')
+                || (Schema::hasTable('erp_ra_i20b_po_accrual_links')
+                    && DB::table('erp_ra_i20b_po_accrual_links')->where('general_posting_id', $id)->exists())) {
+                \App\Services\ErpRaV1\ErpRaV1I20fControlledPostingService::assertContext($g, $userId); // ERP_RA_V1_I20F gate 1
+            }
             if(in_array(strtoupper((string)$g->source_code),self::DRAFT_ONLY_SOURCE_CODES,true))throw new InvalidArgumentException('General Posting realisasi Purchasing adalah draft mapping/preview dan tidak boleh dipost manual. Posting liability dilakukan melalui flow Invoice/AP.');
             $template=$this->generalTemplate((string)$g->template_id,(string)$g->company_code,$g->outlet_id?(string)$g->outlet_id:null,(string)$g->marking);
             if(!hash_equals((string)$g->source_fingerprint,$this->fingerprint($g,$template)))throw new InvalidArgumentException('Source/Template General Posting berubah. Klik Refresh sebelum POST.');
             $preview=$this->previewOne($id);
             if(empty($preview['balanced']))throw new InvalidArgumentException('General Posting tidak balance.');
+            // I10: no PT CoA bridge drift or legacy-account substitution may reach the GL.
+            if (isset($this->decode($g->metadata)['v11_i10'])) {
+                app(\App\Services\ErpV11\I10GeneralPostingBridgeService::class)->assertPersisted($g,$preview['lines']);
+            }
+            // C03: legacy GP must also be backed by current POS evidence.
+            app(FinancePosFreshnessC03::class)->assertLegacyGp($g);
+            // I11: never create a second sales journal for the same recon/marking.
+            app(\App\Services\ErpV11\I11SalesReconciliationService::class)->beforeGeneralPost($g);
+            app(\App\Services\ErpV11\I12SettlementService::class)->beforeGeneralPost($g);
+            // ERP V11 I13: source-backed payroll obligations must match HR snapshot.
+            app(\App\Services\ErpV11\I13PayrollAccrualService::class)->beforeGeneralPost($g);
+            // ERP V11 I14: PRv2/reimburse lifecycle and anti-double-post guard.
+            app(\App\Services\ErpV11\I14FundExpensePostingService::class)->beforeGeneralPost($g);
+            // ERP V11 I15: intercompany Stock Request lifecycle guard and audit.
+            app(\App\Services\ErpV11\I15StockRequestIntercompanyService::class)->beforeGeneralPost($g);
+            app(\App\Services\ErpV11\I16OutletShoppingPostingService::class)->beforeGeneralPost($g);
+            app(\App\Services\ErpV11\I17HppCategoryPostingService::class)->beforeGeneralPost($g);
+            app(\App\Services\ErpV11\I18PettyCashPostingService::class)->beforeGeneralPost($g);
             $version=(int)$g->posting_version+1;$journalKey='GENERAL:'.$g->source_key.':V'.$version;if(strlen($journalKey)>191)throw new InvalidArgumentException('Journal source key terlalu panjang.');
             $journalId=$this->journalService->createDraft([
                 'journal_date'=>(string)$g->journal_date,'business_date'=>(string)$g->business_date,'company_code'=>(string)$g->company_code,
@@ -447,6 +752,18 @@ final class FinanceGeneralPostingService
             $this->journalService->post($journalId,$userId);$journalNo=(string)DB::table('finance_journal_entries')->where('id',$journalId)->value('journal_no');
             DB::table('finance_general_posting_journals')->insert(['id'=>(string)Str::ulid(),'general_posting_id'=>$id,'posting_version'=>$version,'journal_entry_id'=>$journalId,'journal_no'=>$journalNo,'posted_at'=>now(),'created_at'=>now(),'updated_at'=>now()]);
             DB::table('finance_general_postings')->where('id',$id)->update(['status'=>'POSTED','posting_version'=>$version,'posted_at'=>now(),'posted_by_user_id'=>$userId,'updated_by_user_id'=>$userId,'updated_at'=>now()]);
+            // I11: update reconciliation history inside this GL transaction, never asynchronously.
+            app(\App\Services\ErpV11\I11SalesReconciliationService::class)->afterGeneralPost($g,$journalId,$journalNo,$userId);
+            app(\App\Services\ErpV11\I12SettlementService::class)->afterGeneralPost($g,$journalId,$userId);
+            // ERP V11 I13: payroll GL posting finalized atomically.
+            app(\App\Services\ErpV11\I13PayrollAccrualService::class)->afterGeneralPost($g,$journalId,$userId);
+            // ERP V11 I14: PRv2/reimburse lifecycle and anti-double-post guard.
+            app(\App\Services\ErpV11\I14FundExpensePostingService::class)->afterGeneralPost($g,$journalId,$userId);
+            // ERP V11 I15: intercompany Stock Request lifecycle guard and audit.
+            app(\App\Services\ErpV11\I15StockRequestIntercompanyService::class)->afterGeneralPost($g,$journalId,$userId);
+            app(\App\Services\ErpV11\I16OutletShoppingPostingService::class)->afterGeneralPost($g,$journalId,$userId);
+            app(\App\Services\ErpV11\I17HppCategoryPostingService::class)->afterGeneralPost($g,$journalId,$userId);
+            app(\App\Services\ErpV11\I18PettyCashPostingService::class)->afterGeneralPost($g,$journalId,$userId);
             return ['id'=>$id,'status'=>'POSTED','posting_version'=>$version,'journal_entry_id'=>$journalId,'journal_no'=>$journalNo,'idempotent'=>false];
         },3);
     }
@@ -457,17 +774,48 @@ final class FinanceGeneralPostingService
         return ['items'=>$result,'success_count'=>collect($result)->where('ok',true)->count(),'failed_count'=>collect($result)->where('ok',false)->count()];
     }
 
-    public function reopen(string $id,string $reason,?string $userId): void
+    public function reopen(string $id,string $reason,?string $userId,?string $localReversalDate=null): void
     {
+        $f15 = app(FinanceF15ALocalGpWriterService::class);
+        if ($f15->isActive()) {
+            // Local pilot requires an explicitly selected reversal date. A caller
+            // that omits it is blocked; do not infer a possibly locked period.
+            $f15->reopen($id,$reason,$userId,(string)$localReversalDate);
+            return;
+        }
         DB::transaction(function()use($id,$reason,$userId):void{
-            $g=$this->posting($id,true);if($g->status!=='POSTED')throw new InvalidArgumentException('Hanya General Posting POSTED yang dapat di-unpost.');
+            $g=$this->posting($id,true);\App\Services\ErpRaV1\ErpRaV1I11Hf06bControlledPostingService::assertNoSingleLegReopen($id);
+            \App\Services\ErpRaV1\ErpRaV1I20fControlledPostingService::assertNoSingleLegReopen($id); // ERP_RA_V1_I20F batch reversal
+            if($g->status!=='POSTED')throw new InvalidArgumentException('Hanya General Posting POSTED yang dapat di-unpost.');
             $link=DB::table('finance_general_posting_journals')->where('general_posting_id',$id)->where('posting_version',$g->posting_version)->lockForUpdate()->first();if(!$link)throw new InvalidArgumentException('Journal history General Posting tidak ditemukan.');
             if($link->reversal_journal_id){DB::table('finance_general_postings')->where('id',$id)->update(['status'=>'DRAFT','posted_at'=>null,'posted_by_user_id'=>null,'updated_at'=>now()]);return;}
             $this->assertReconciliationSettlementReversalAllowed((string)$link->journal_entry_id);
+            app(\App\Services\ErpV11\I11SalesReconciliationService::class)->beforeGeneralReopen($g,(string)$link->journal_entry_id);
+            app(\App\Services\ErpV11\I12SettlementService::class)->assertReconciliationReopenAllowed($g);
+            // ERP V11 I13: reverse payments before salary accrual.
+            app(\App\Services\ErpV11\I13PayrollAccrualService::class)->beforeGeneralReopen($g);
+            // ERP V11 I14: PRv2/reimburse lifecycle and anti-double-post guard.
+            app(\App\Services\ErpV11\I14FundExpensePostingService::class)->beforeGeneralReopen($g);
+            // ERP V11 I15: intercompany Stock Request lifecycle guard and audit.
+            app(\App\Services\ErpV11\I15StockRequestIntercompanyService::class)->beforeGeneralReopen($g);
+            app(\App\Services\ErpV11\I16OutletShoppingPostingService::class)->beforeGeneralReopen($g);
+            app(\App\Services\ErpV11\I17HppCategoryPostingService::class)->beforeGeneralReopen($g);
+            app(\App\Services\ErpV11\I18PettyCashPostingService::class)->beforeGeneralReopen($g);
             $originalDate=(string)(DB::table('finance_journal_entries')->where('id',$link->journal_entry_id)->value('journal_date')?:$g->journal_date);
             $reversalId=$this->journalService->reverse((string)$link->journal_entry_id,$originalDate,$reason,$userId);$reversalNo=(string)DB::table('finance_journal_entries')->where('id',$reversalId)->value('journal_no');
             DB::table('finance_general_posting_journals')->where('id',$link->id)->update(['reversal_journal_id'=>$reversalId,'reversal_journal_no'=>$reversalNo,'reversed_at'=>now(),'updated_at'=>now()]);
             DB::table('finance_general_postings')->where('id',$id)->update(['status'=>'DRAFT','posted_at'=>null,'posted_by_user_id'=>null,'reopened_at'=>now(),'reopened_by_user_id'=>$userId,'reopen_reason'=>$reason,'updated_by_user_id'=>$userId,'updated_at'=>now()]);
+            app(\App\Services\ErpV11\I11SalesReconciliationService::class)->afterGeneralReopen($g,(string)$link->journal_entry_id,$reversalId,$reversalNo);
+            app(\App\Services\ErpV11\I12SettlementService::class)->afterGeneralReopen($g,$reversalId,$userId);
+            // ERP V11 I13: reconstruct outstanding after reversal.
+            app(\App\Services\ErpV11\I13PayrollAccrualService::class)->afterGeneralReopen($g,$reversalId,$userId);
+            // ERP V11 I14: PRv2/reimburse lifecycle and anti-double-post guard.
+            app(\App\Services\ErpV11\I14FundExpensePostingService::class)->afterGeneralReopen($g,$reversalId,$userId);
+            // ERP V11 I15: intercompany Stock Request lifecycle guard and audit.
+            app(\App\Services\ErpV11\I15StockRequestIntercompanyService::class)->afterGeneralReopen($g,$reversalId,$userId);
+            app(\App\Services\ErpV11\I16OutletShoppingPostingService::class)->afterGeneralReopen($g,$reversalId,$userId);
+            app(\App\Services\ErpV11\I17HppCategoryPostingService::class)->afterGeneralReopen($g,$reversalId,$userId);
+            app(\App\Services\ErpV11\I18PettyCashPostingService::class)->afterGeneralReopen($g,$reversalId,$userId);
         },3);
     }
 
@@ -504,6 +852,37 @@ final class FinanceGeneralPostingService
             if($hasHistory || (int)$g->posting_version > 0){
                 throw new InvalidArgumentException('General Posting yang sudah memiliki histori GL tidak boleh dihapus karena akan memutus lineage accounting. Biarkan sebagai DRAFT setelah Unpost.');
             }
+            // ERP-FZ06:STAGE-DELETE-HOLD — source lineage cannot be physically deleted.
+            if (Schema::hasTable('finance_fz06_lifecycle_links')
+                && DB::table('finance_fz06_lifecycle_links')->where('general_posting_id',$id)
+                    ->where('stage','!=','BUYER_PAYMENT_TREASURY')->exists()) {
+                throw new InvalidArgumentException('FZ06 GP sumber terkunci: audit/reconcile dulu, jangan hapus fisik.');
+            }
+            // ERP-FZ05:PO-DELETE-HOLD — preserve source lineage and draft hold across retries.
+            if (Schema::hasTable('finance_fz05_purchasing_po_links')
+                && DB::table('finance_fz05_purchasing_po_links')
+                    ->where('general_posting_id', $id)->exists()) {
+                throw new InvalidArgumentException('GP accrual PO FZ05 terkait sumber Stock Request; hapus/cancel hanya melalui rekonsiliasi FZ06.');
+            }
+            // ERP_RA_V1_I20E: physical deletion would orphan immutable Purchasing GP links.
+            foreach (['erp_ra_i20b_po_accrual_links','erp_ra_i20c_transfer_gp_links','erp_ra_i20d_gp_links'] as $t) {
+                if (Schema::hasTable($t) && DB::table($t)->where('general_posting_id', $id)->exists()) {
+                    throw new InvalidArgumentException('GP Purchasing terhubung ke dokumen sumber. Gunakan Batalkan Draft di Purchasing Posting, bukan Hapus.');
+                }
+            }
+            // I11 linkage is restrictive; only never-posted draft can release reconciliation.
+            app(FinanceF07SettlementDraftService::class)->beforeGeneralDelete($g);
+            app(\App\Services\ErpV11\I11SalesReconciliationService::class)->beforeGeneralDelete($g);
+            app(\App\Services\ErpV11\I12SettlementService::class)->beforeGeneralDelete($g);
+            // ERP V11 I13: release never-posted payroll reservations.
+            app(\App\Services\ErpV11\I13PayrollAccrualService::class)->beforeGeneralDelete($g);
+            // ERP V11 I14: PRv2/reimburse lifecycle and anti-double-post guard.
+            app(\App\Services\ErpV11\I14FundExpensePostingService::class)->beforeGeneralDelete($g);
+            // ERP V11 I15: intercompany Stock Request lifecycle guard and audit.
+            app(\App\Services\ErpV11\I15StockRequestIntercompanyService::class)->beforeGeneralDelete($g);
+            app(\App\Services\ErpV11\I16OutletShoppingPostingService::class)->beforeGeneralDelete($g);
+            app(\App\Services\ErpV11\I17HppCategoryPostingService::class)->beforeGeneralDelete($g);
+            app(\App\Services\ErpV11\I18PettyCashPostingService::class)->beforeGeneralDelete($g);
             DB::table('finance_general_postings')->where('id',$id)->delete();
         },3);
     }
@@ -548,8 +927,68 @@ final class FinanceGeneralPostingService
         return collect($normalized)->map(function($l)use($accounts){$a=$accounts->get($l['account_id']);return $l+['account_code'=>(string)($a->code??''),'account_name'=>(string)($a->name??'')];})->all();
     }
 
-    private function isSnapshot(object $g): bool{return strtoupper((string)($this->decode($g->metadata)['posting_mode']??''))==='SNAPSHOT';}
-    private function decorate(array $row): array{$m=$this->decode($row['metadata']??null);$row['posting_origin']=strtoupper((string)($m['posting_origin']??'MANUAL'));$row['posting_mode']=strtoupper((string)($m['posting_mode']??'TEMPLATE'));$row['source_module']=$m['source_module']??$row['source_code']??null;$row['source_identity']=$m['source_identity']??null;$row['is_auto']=$row['posting_origin']==='AUTO';$row['is_snapshot']=$row['posting_mode']==='SNAPSHOT';$row['can_correct_snapshot']=($row['status']??null)==='DRAFT'&&$row['is_snapshot']&&!empty($row['reopened_at']);$row['can_delete_draft']=($row['status']??null)==='DRAFT'&&(int)($row['posting_version']??0)===0;$row['corrections']=$m['corrections']??[];return $row;}
+    /** No finance_chart_of_accounts access on the native V11 line path. */
+    private function nativeV11Lines(string $company, array $lines): array
+    {
+        if (!in_array($company, ['BKJB', 'MDMF'], true) || count($lines) < 2 || count($lines) > 100) {
+            throw new InvalidArgumentException('GP V11 membutuhkan 2–100 baris untuk PT BKJB/MDMF.');
+        }
+        $result = []; $totalDebit = 0; $totalCredit = 0;
+        foreach (array_values($lines) as $i => $line) {
+            if (!is_array($line)) throw new InvalidArgumentException('Baris V11 harus array.');
+            $id = trim((string) ($line['v11_coa_id'] ?? ''));
+            $exists = DB::table('finance_v11_company_coas')
+                ->where('id', $id)->where('company_code', $company)
+                ->where('is_active', true)->where('is_postable', true)
+                ->where('is_header', false)->exists();
+            if (!$exists) throw new InvalidArgumentException('Baris '.($i + 1).': COA V11 tidak valid/aktif dalam PT.');
+            $money = function (mixed $value): int {
+                $text = trim((string) $value);
+                if (!preg_match('/^\d{1,12}(?:\.\d{1,2})?$/D', $text)) {
+                    throw new InvalidArgumentException('Nominal V11 harus tepat dua desimal dan non-negatif.');
+                }
+                [$whole, $fraction] = array_pad(explode('.', $text, 2), 2, '');
+                return ((int) $whole) * 100 + (int) str_pad($fraction, 2, '0');
+            };
+            $d = $money($line['debit'] ?? '0');
+            $c = $money($line['credit'] ?? '0');
+            if (($d > 0 && $c > 0) || ($d === 0 && $c === 0)) {
+                throw new InvalidArgumentException('Baris V11 wajib satu sisi debit atau credit.');
+            }
+            $result[] = ['v11_coa_id' => $id, 'debit' => round($d / 100, 2),
+                'credit' => round($c / 100, 2),
+                'description' => trim((string) ($line['description'] ?? '')) ?: 'Draft V11 '.($i + 1)];
+            $totalDebit += $d; $totalCredit += $c;
+        }
+        if ($totalDebit <= 0 || $totalDebit !== $totalCredit) {
+            throw new InvalidArgumentException('GP V11 tidak balance tepat hingga sen.');
+        }
+        return $result;
+    }
+
+    private function nativeV11Preview(string $company, array $lines): array
+    {
+        $normalized = $this->nativeV11Lines($company, $lines);
+        $ids = array_column($normalized, 'v11_coa_id');
+        $accounts = DB::table('finance_v11_company_coas')
+            ->where('company_code', $company)->whereIn('id', $ids)
+            ->get(['id', 'code', 'name', 'account_type', 'normal_balance'])->keyBy('id');
+        return array_map(static function (array $line) use ($accounts): array {
+            $account = $accounts->get($line['v11_coa_id']);
+            return $line + [
+                // For display compatibility only. Never send to legacy journal writer.
+                'account_id' => $line['v11_coa_id'],
+                'account_code' => (string) $account->code,
+                'account_name' => (string) $account->name,
+                'account_type' => (string) $account->account_type,
+                'normal_balance' => (string) $account->normal_balance,
+                'coa_system' => 'V11',
+            ];
+        }, $normalized);
+    }
+
+    private function isSnapshot(object $g): bool{return in_array(strtoupper((string)($this->decode($g->metadata)['posting_mode']??'')),['SNAPSHOT','V11_NATIVE_SNAPSHOT'],true);}
+    private function decorate(array $row): array{$m=$this->decode($row['metadata']??null);$row['posting_origin']=strtoupper((string)($m['posting_origin']??'MANUAL'));$row['posting_mode']=strtoupper((string)($m['posting_mode']??'TEMPLATE'));$row['source_module']=$m['source_module']??$row['source_code']??null;$row['source_identity']=$m['source_identity']??null;$row['is_auto']=$row['posting_origin']==='AUTO';$row['is_snapshot']=in_array($row['posting_mode'],['SNAPSHOT','V11_NATIVE_SNAPSHOT'],true);$row['can_correct_snapshot']=($row['status']??null)==='DRAFT'&&$row['posting_mode']!=='V11_NATIVE_SNAPSHOT';$row['can_edit_lines']=$row['can_correct_snapshot'];$row['posting_category']=$m['posting_category']??($m['v11_i10']['category']??'OTHER');$row['can_delete_draft']=($row['status']??null)==='DRAFT'&&(int)($row['posting_version']??0)===0;$row['corrections']=$m['corrections']??[];return $row;}
     private function templateContext(object $g): array{return ['amount'=>(float)$g->amount,'subtotal'=>(float)$g->subtotal,'tax'=>(float)$g->tax,'discount'=>(float)$g->discount,'rounding'=>(float)$g->rounding,'mdr'=>(float)$g->mdr,'admin_fee'=>(float)$g->admin_fee,'payable'=>(float)$g->payable,'cogs'=>0,'payroll'=>0,'description'=>(string)$g->description,'reference_no'=>(string)($g->reference_no??''),'source_code'=>(string)$g->source_code,'company_code'=>(string)$g->company_code,'outlet_id'=>$g->outlet_id?(string)$g->outlet_id:null,'marking'=>(string)$g->marking];}
     private function context(array $data): array{$amount=round((float)($data['amount']??0),2);if($amount<=0)throw new InvalidArgumentException('Amount harus lebih besar dari 0.');$result=['amount'=>$amount];foreach(['subtotal','tax','discount','rounding','mdr','admin_fee','payable'] as $k)$result[$k]=round((float)($data[$k]??($k==='subtotal'||$k==='payable'?$amount:0)),2);return $result;}
     private function posting(string $id,bool $lock=false):object{$q=DB::table('finance_general_postings')->where('id',$id);if($lock)$q->lockForUpdate();$g=$q->first();if(!$g)throw new InvalidArgumentException('General Posting tidak ditemukan.');return $g;}

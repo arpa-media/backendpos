@@ -16,7 +16,21 @@ class SaleCancelRequestResource extends JsonResource
         $r = $this->resource;
 
         $voidItemsTotal = $this->voidSnapshotAmount($r->void_items_snapshot ?? []);
-        $voidTotal = $this->voidFinancialAmount($r, $voidItemsTotal);
+        $versioned = $r->relationLoaded('sale') && $r->sale && \App\Support\VersionedVoidV4::isV4($r->sale) && (string) $r->request_type === 'VOID';
+        $financial = null;
+        $financialError = null;
+        if ($versioned) {
+            $financial = $r->void_financial_snapshot;
+            if ((string) $r->status === 'PENDING') {
+                try {
+                    $r->sale->loadMissing('items');
+                    $financial = \App\Support\VersionedVoidV4::plan($r->sale,$r->sale->items,$r->void_items_snapshot ?: []);
+                } catch (\Illuminate\Validation\ValidationException $e) { $financialError = 'VOID selection or pricing snapshot changed; refresh request.'; }
+            } elseif ((string) $r->status === 'APPROVED' && !is_array($financial)) {
+                $financialError = 'Approved V4 VOID snapshot unavailable.';
+            }
+        }
+        $voidTotal = $versioned ? ($financial['void_total'] ?? null) : $this->voidFinancialAmount($r, $voidItemsTotal);
         $sale = null;
         if ($r->relationLoaded('sale') && $r->sale) {
             $s = $r->sale;
@@ -24,6 +38,8 @@ class SaleCancelRequestResource extends JsonResource
                 'id' => (string) $s->id,
                 'sale_number' => (string) $s->sale_number,
                 'channel' => (string) $s->channel,
+                'pricing_rule_version' => $s->pricing_rule_version,
+                'tax_percent' => (int) ($s->tax_percent_snapshot ?? 0),
                 'status' => (string) $s->status,
                 'subtotal' => (int) ($s->subtotal ?? 0),
                 'discount_amount' => (int) ($s->discount_amount ?? 0),
@@ -71,6 +87,10 @@ class SaleCancelRequestResource extends JsonResource
             'void_items_snapshot' => $r->void_items_snapshot ?: [],
             'void_items_total' => $voidItemsTotal,
             'void_total' => $voidTotal,
+
+            'pricing_rule_version' => $versioned ? 4 : ($r->relationLoaded('sale') ? ($r->sale?->pricing_rule_version ?? null) : null),
+            'void_financial_snapshot' => $financial,
+            'void_financial_error' => $financialError,
 
             // PATCH-9: include sale snapshot for admin confirm modal
             'sale' => $sale,

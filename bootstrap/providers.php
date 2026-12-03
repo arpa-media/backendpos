@@ -2,6 +2,7 @@
 
 return [
     App\Providers\AppServiceProvider::class,
+    App\Providers\ErpV8I04Hf01PermissionTraceProvider::class,
     App\Providers\StockInventoryRouteServiceProvider::class,
     App\Providers\PurchasingRouteServiceProvider::class,
     App\Providers\WarehouseRouteServiceProvider::class,

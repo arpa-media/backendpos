@@ -43,6 +43,19 @@ final class FinanceGeneralLedgerProductionService
         ];
     }
 
+    /** I22: Metadata and authorization are resolved before response streaming. */
+    public function prepareStreamExport(string $accountId, array $filters, array $allowedOutletIds, bool $canIncludeCorporate): array
+    {
+        unset($filters['account_type']);
+        return $this->ledger->prepareStreamExport($accountId, $filters, $allowedOutletIds, $canIncludeCorporate);
+    }
+
+    /** I22: Incrementally send CSV rows without collecting all periods in PHP. */
+    public function streamPreparedExportRows(array $prepared, callable $emit): float
+    {
+        return $this->ledger->streamPreparedExportRows($prepared, $emit);
+    }
+
     public function exportData(string $accountId, array $filters, array $allowedOutletIds, bool $canIncludeCorporate): array
     {
         unset($filters['account_type']);

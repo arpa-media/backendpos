@@ -11,7 +11,7 @@ class ActualStockLedgerViewService
     /**
      * Actual Stock authoritative policy:
      * - OPEN: Initial Stock from Par Stock is the authoritative opening anchor.
-     * - IN  : completed Warehouse V3 GR + released legacy Warehouse GR.
+     * - IN  : completed Warehouse V3 GR + released legacy Warehouse GR + posted Outlet Shopping GR batches.
      * - OUT : submitted Stock Opname acts as an absolute event-time anchor.
      * - Manual Stock and COGS consumption/reversal are intentionally excluded.
      *
@@ -173,7 +173,7 @@ class ActualStockLedgerViewService
             'outlet_id' => $outletId,
             'policy' => [
                 'opening' => ['par_stock_initial_balance'],
-                'increase' => ['warehouse_good_receipt'],
+                'increase' => ['warehouse_good_receipt', 'outlet_shopping_goods_receipt_batch'],
                 'decrease' => ['submitted_stock_opname'],
                 'excluded' => ['opening_stock_from_stock_movement_valuation', 'manual_stock', 'cogs_sale_consumption', 'cogs_sale_reversal'],
                 'opname_semantics' => 'absolute_timestamp_anchor',
@@ -469,7 +469,7 @@ class ActualStockLedgerViewService
                 ->join('stk_goods_receipt_items as i', 'i.goods_receipt_id', '=', 'g.id')
                 ->leftJoin('pur_supplier_sources as ss', 'ss.id', '=', 'g.supplier_source_id')
                 ->where('g.outlet_id', $outletId)
-                ->where('g.receipt_type', 'warehouse')
+                ->whereIn('g.receipt_type', ['warehouse', 'outlet_shopping'])
                 ->where('g.status', 'released')
                 ->where('i.received_qty', '>', 0);
             if ($skuId) $q->where('i.sku_id', $skuId);
@@ -477,7 +477,7 @@ class ActualStockLedgerViewService
 
             foreach ($q->get([
                 'i.id', 'i.sku_id', 'i.received_qty', 'i.notes',
-                'g.id as reference_id', 'g.gr_number', 'g.receipt_date', 'g.released_at', 'g.received_at',
+                'g.id as reference_id', 'g.gr_number', 'g.receipt_type', 'g.receipt_date', 'g.released_at', 'g.received_at',
                 'ss.name as supplier_name',
             ]) as $row) {
                 $events->push([
@@ -493,7 +493,8 @@ class ActualStockLedgerViewService
                     'reference_id' => (string) $row->reference_id,
                     'reference_line_id' => (string) $row->id,
                     'reference_number' => (string) $row->gr_number,
-                    'counterparty' => $row->supplier_name ? (string) $row->supplier_name : 'Warehouse',
+                    'counterparty' => $row->supplier_name ? (string) $row->supplier_name
+                        : ($row->receipt_type === 'outlet_shopping' ? 'Outlet Shopping' : 'Warehouse'),
                     'notes' => $row->notes,
                 ]);
             }

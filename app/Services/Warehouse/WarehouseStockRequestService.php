@@ -29,7 +29,7 @@ class WarehouseStockRequestService
     ) {
     }
 
-    public function options(array $outletScope): array
+    public function options(array $outletScope, bool $summaryOnly = false): array
     {
         /** @var Outlet $outlet */
         $outlet = $outletScope['selected'];
@@ -37,6 +37,29 @@ class WarehouseStockRequestService
         $warehouse = $chain?->warehouse;
         $warehouseId = $warehouse?->id;
         $today = now('Asia/Jakarta')->toDateString();
+
+        // ERP V4 I12: listing only needs outlet and Chain Supply metadata.
+        // Do not query every SKU, UOM, inventory balance and Par Stock until the editor is opened.
+        // The no-flag API remains byte-for-byte compatible with older consumers.
+        if ($summaryOnly) {
+            return [
+                'outlet' => $this->outletPayload($outlet),
+                'scope_locked' => (bool) ($outletScope['scope_locked'] ?? true),
+                'can_adjust_scope' => (bool) ($outletScope['can_adjust_scope'] ?? false),
+                'assignment_id' => $outletScope['assignment_id'] ?? null,
+                'chain_supply' => $chain ? [
+                    'id' => (string) $chain->id,
+                    'warehouse_id' => (string) $chain->warehouse_id,
+                    'warehouse' => $this->outletPayload($warehouse),
+                    'handoff_mode' => (string) ($chain->request_handoff_mode ?: WarehouseStockRequestHandoff::MODE_DIRECT_INTERNAL_PO),
+                    'request_lead_days' => (int) ($chain->request_lead_days ?? 1),
+                ] : null,
+                'recommendation' => null,
+                'can_submit' => $chain !== null,
+                'items' => [],
+                'catalog_deferred' => true,
+            ];
+        }
 
         $warehouseBalances = $warehouseId
             ? DB::table('stk_inventory_balances')->where('outlet_id', $warehouseId)->pluck('on_hand_qty', 'sku_id')
@@ -78,9 +101,11 @@ class WarehouseStockRequestService
                 ->with('uom:id,code,name,symbol,decimal_places');
         }
 
+        // ERP V5 I08: SKU Method OS belongs to Outlet Shopping, never a Warehouse recommendation.
         $skus = WarehouseSku::query()
             ->with($relations)
             ->where('is_active', true)
+            ->when(Schema::hasColumn('stk_skus', 'method'), static fn ($query) => $query->where('method', 'WH'))
             ->orderBy('name')
             ->get()
             ->map(function (WarehouseSku $sku) use ($warehouseBalances, $outletBalances, $parStocks, $hasSkuUomMappings): array {
@@ -239,7 +264,7 @@ class WarehouseStockRequestService
     public function listOutlet(string $outletId, array $filters): array
     {
         $query = WarehouseStockRequest::query()
-            ->with(['outlet:id,code,name,timezone', 'destinationWarehouse:id,code,name,timezone', 'handoff.purchaseOrder:id,po_number,status,total_amount', 'draftPurchaseOrder:id,po_number,status,total_amount'])
+            ->with(['items:id,stock_request_id,requested_qty_base,requested_qty,line_total_snapshot', 'outlet:id,code,name,timezone', 'destinationWarehouse:id,code,name,timezone', 'handoff.purchaseOrder:id,po_number,status,total_amount', 'draftPurchaseOrder:id,po_number,status,total_amount'])
             ->where('outlet_id', $outletId)
             ->where('request_channel', 'warehouse_operations');
 
@@ -252,7 +277,7 @@ class WarehouseStockRequestService
     public function listInbox(string $warehouseId, array $filters): array
     {
         $query = WarehouseStockRequest::query()
-            ->with(['outlet:id,code,name,timezone', 'destinationWarehouse:id,code,name,timezone', 'acceptedBy:id,name,nisj', 'handoff.purchaseOrder:id,po_number,status,total_amount', 'draftPurchaseOrder:id,po_number,status,total_amount'])
+            ->with(['items:id,stock_request_id,requested_qty_base,requested_qty,line_total_snapshot', 'outlet:id,code,name,timezone', 'destinationWarehouse:id,code,name,timezone', 'acceptedBy:id,name,nisj', 'handoff.purchaseOrder:id,po_number,status,total_amount', 'draftPurchaseOrder:id,po_number,status,total_amount'])
             ->where('destination_warehouse_id', $warehouseId)
             ->where('request_channel', 'warehouse_operations')
             ->whereIn('status', [
@@ -436,6 +461,11 @@ class WarehouseStockRequestService
             }
             if ($request->items->isEmpty()) {
                 throw ValidationException::withMessages(['items' => ['Stock Request minimal memiliki satu item.']]);
+            }
+            // ERP V5 I08: reject stale draft when its SKU is subsequently switched to OS.
+            if (Schema::hasColumn('stk_skus', 'method') && DB::table('stk_skus')
+                ->whereIn('id', $request->items->pluck('sku_id')->all())->where('method', 'OS')->exists()) {
+                throw ValidationException::withMessages(['items' => ['Draft berisi SKU Method OS. Hapus/pindahkan ke Outlet Shopping sebelum submit.']]);
             }
 
             $chain = WarehouseChainSupply::query()
@@ -630,6 +660,10 @@ class WarehouseStockRequestService
 
             /** @var WarehouseSku $sku */
             $sku = WarehouseSku::query()->with(['baseUom', 'purchaseUom'])->where('is_active', true)->findOrFail($skuId);
+            // ERP V5 I08: direct manual selection cannot bypass Method WH enforcement.
+            if (Schema::hasColumn('stk_skus', 'method') && strtoupper((string) ($sku->method ?? 'WH')) !== 'WH') {
+                throw ValidationException::withMessages(["items.{$index}.sku_id" => ['SKU Method OS hanya boleh diajukan lewat Outlet Shopping.']]);
+            }
             $uom = $this->resolveRequestUom($sku, (string) $line['uom_id']);
             $qtyUom = round((float) $line['qty'], 4);
             $conversion = round((float) $uom['conversion_factor'], 8);
@@ -890,7 +924,9 @@ class WarehouseStockRequestService
 
     private function serializeSummary(WarehouseStockRequest $request): array
     {
-        $request->loadMissing(['items', 'outlet', 'destinationWarehouse', 'handoff.purchaseOrder', 'draftPurchaseOrder', 'canonicalFundRequest']);
+        // canonical_fund_request_id is already present on the request; loading that relation
+        // for every list row caused an unnecessary query. Details may load it separately.
+        $request->loadMissing(['items', 'outlet', 'destinationWarehouse', 'handoff.purchaseOrder', 'draftPurchaseOrder']);
         $qty = (float) $request->items->sum(fn ($item) => (float) ($item->requested_qty_base ?: $item->requested_qty));
         $estimatedTotal = (float) $request->items->sum(fn ($item) => (float) ($item->line_total_snapshot ?: 0));
 

@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Services\Purchasing\NonWarehouseStockRequestFundBridgeService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema; // ERP V5 I08
 use Illuminate\Validation\ValidationException;
 
 class StockCancellationService
@@ -113,6 +114,7 @@ class StockCancellationService
                     ],
                 ]);
             }
+            $this->assertNoOutletShoppingOpnameDraftI08($document); // ERP V5 I08: protect OS provenance
 
             $existing = $this->pendingQuery(StockCancellationRequest::TYPE_STOCK_OPNAME, $document->id)
                 ->lockForUpdate()
@@ -287,6 +289,7 @@ class StockCancellationService
                 'status' => ['Stock Opname masih dipakai oleh Request Stock '.$blockingRequest->request_number.'.'],
             ]);
         }
+        $this->assertNoOutletShoppingOpnameDraftI08($document); // ERP V5 I08: recheck before approval
 
         StockRequest::query()
             ->where('source_opname_id', $document->id)
@@ -303,6 +306,21 @@ class StockCancellationService
             'submitted_at' => null,
             'updated_by_user_id' => $userId,
         ])->save();
+    }
+
+    // ERP V5 I08: an OS request must never lose its linked submitted opname.
+    private function assertNoOutletShoppingOpnameDraftI08(StockOpname $document): void
+    {
+        if (! Schema::hasTable('fnb_os_requests')) return;
+        $existing = DB::table('fnb_os_requests')
+            ->where('outlet_id', (string) $document->outlet_id)
+            ->where('client_request_key', StockOpnameMethodRouterV5I08::sourceKey((string) $document->outlet_id, (string) $document->id))
+            ->first(['request_number']);
+        if ($existing) {
+            throw ValidationException::withMessages([
+                'status' => ['Stock Opname digunakan Outlet Shopping '.$existing->request_number.'. Hapus draft OS lebih dahulu; dokumen submitted memerlukan prosedur koreksi FnB.'],
+            ]);
+        }
     }
 
     private function recordRejectedTimeline(StockCancellationRequest $cancellation, string $userId, ?string $notes): void

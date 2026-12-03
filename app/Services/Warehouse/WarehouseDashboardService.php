@@ -35,7 +35,7 @@ class WarehouseDashboardService
             ? DB::table('wh_v3_production_material_requests')->where('warehouse_id', $selectedId)->where('status', 'pending')->count()
             : 0;
         $checkerPrepareV3 = $selectedId && Schema::hasTable('wh_v3_logistics_prepare_requests')
-            ? DB::table('wh_v3_logistics_prepare_requests')->where('warehouse_id', $selectedId)->whereIn('status', ['queued','preparing'])->count()
+            ? DB::table('wh_v3_logistics_prepare_requests')->where('warehouse_id', $selectedId)/* V5-I12-DASHBOARD-QUEUE: count/read Ready as an open Checker */->whereIn('status', ['queued','preparing','ready'])->count()
             : 0;
 
         $purchasingPrDraft = $selectedId && Schema::hasTable('wh_purchase_requests')

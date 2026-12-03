@@ -38,3 +38,14 @@ Schedule::command('warehouse:stock-request-auto-approve')
     ->dailyAt('06:00')
     ->timezone('Asia/Jakarta')
     ->withoutOverlapping();
+
+// F12-D: Outlet Shopping legacy PO/GR Finance auto-post is DISABLED.
+// Keep its outbox/history for audit; native V11 F11 accrual uses GP DRAFT only.
+// Do not schedule the legacy command until a separate finance cutover is certified.
+
+// ERP-FZ06:SAFE-SCHEDULE — disabled until explicit UAT cutover flag is true.
+if (config('finance_fz06.enabled', false) === true) {
+    Schedule::command('erp:fz06-lifecycle --scan --apply --limit=20')
+        ->everyFiveMinutes()
+        ->withoutOverlapping();
+}

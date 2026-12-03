@@ -190,8 +190,9 @@ class StockSnapshotService
                 'sku_id' => $skuId,
                 'sku_code' => (string) $sku->sku_code,
                 'sku_name' => (string) $sku->name,
-                // V13 I14: nullable SKU usage classification from I13, used only by UI filters.
-                'sku_type' => in_array((string) ($sku->sku_type ?? ''), ['bar', 'kitchen'], true) ? (string) $sku->sku_type : null,
+                // ERP V5 I07: expose utensils and method for Stock Opname / I08 routing.
+                'sku_type' => in_array((string) ($sku->sku_type ?? ''), ['bar', 'kitchen', 'utensils'], true) ? (string) $sku->sku_type : null,
+                'method' => (string) ($sku->method ?: 'WH'),
                 'category_id' => (string) $sku->category_id,
                 'category_name' => (string) ($sku->category?->name ?? '-'),
                 'uom_id' => $baseUomId,

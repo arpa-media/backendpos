@@ -18,7 +18,8 @@ final class OpeningStockV13I13Controller extends StockInventoryBaseController
         if ($outletId instanceof JsonResponse) return $outletId;
         $filters = $request->validate([
             'q' => ['nullable', 'string', 'max:120'],
-            'sku_type' => ['nullable', Rule::in(['bar', 'kitchen'])],
+            // ERP V5 I07: opening stock preview now supports Utensils.
+            'sku_type' => ['nullable', Rule::in(['bar', 'kitchen', 'utensils'])],
             'page' => ['nullable', 'integer', 'min:1'],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:50'],
         ]);

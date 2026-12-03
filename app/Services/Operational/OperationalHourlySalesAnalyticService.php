@@ -3,6 +3,8 @@
 namespace App\Services\Operational;
 
 use App\Support\TransactionDate;
+// ERP V5 I10: business-hour elapsed window honors WITA 01:00 cutoff.
+use App\Support\HourlyBusinessClockV5I10;
 use Carbon\CarbonImmutable;
 
 class OperationalHourlySalesAnalyticService
@@ -19,42 +21,29 @@ class OperationalHourlySalesAnalyticService
         $currentDate = TransactionDate::businessTodayDateString($timezone);
         $currentHour = (int) CarbonImmutable::now($timezone)->format('G');
 
-        $isCurrentBaseline = $baselineDate === $currentDate;
-        $materializedStatus = $isCurrentBaseline
-            ? [
-                'contract' => 'erp_finance_v8_i08_hourly_live',
-                'ready' => true,
-                'state' => 'live_current_business_date',
-                'source' => 'report_sale_business_dates + sales (one business date only)',
-                'http_backfill' => false,
-            ]
-            : $this->hourlySummaryService->readContractStatus($outletIds, $baselineDate);
+        // ERP V5 I10: both dates read paid raw sales with TransactionDate's
+        // canonical one-business-date predicate; NO hourly/date materialized read.
+        $baseline = $this->hourlySummaryService->exactSalesSeries($outletIds, $baselineDate);
+        $live = $baselineDate === $currentDate
+            ? $baseline
+            : $this->hourlySummaryService->exactSalesSeries($outletIds, $currentDate);
+        $liveOutlets = $this->hourlySummaryService->exactOutletCurrentHour($outletIds, $currentDate, $currentHour);
 
-        $useExactHistoricalFallback = ! $isCurrentBaseline && ! ($materializedStatus['ready'] ?? false);
+        $reportingSource = [
+            'contract' => 'erp_v5_i10_hourly_exact_live',
+            'ready' => true,
+            'state' => 'live_exact_business_date',
+            'read_mode' => 'live',
+            'source' => 'sales (PAID, non-deleted) + TransactionDate exact business date',
+            'business_date' => $currentDate,
+            'baseline_date' => $baselineDate,
+            'materialized_ready' => false,
+            'http_backfill' => false,
+        ];
 
-        if ($useExactHistoricalFallback) {
-            $baseline = $this->hourlySummaryService->exactSalesSeries($outletIds, $baselineDate);
-            $reportingSource = array_merge($materializedStatus, [
-                'ready' => true,
-                'materialized_ready' => false,
-                'state' => 'served_by_exact_historical_fallback',
-                'read_mode' => 'live_historical_fallback',
-                'source' => 'sales raw exact one-business-date TransactionDate resolver',
-                'fallback_reason' => 'hourly_materialization_not_ready',
-                'http_backfill' => false,
-            ]);
-        } else {
-            $baseline = $isCurrentBaseline
-                ? $this->hourlySummaryService->liveSalesSeries($outletIds, $baselineDate)
-                : $this->hourlySummaryService->historicalSalesSeries($outletIds, $baselineDate);
-            $reportingSource = array_merge($materializedStatus, [
-                'materialized_ready' => ! $isCurrentBaseline,
-                'read_mode' => $isCurrentBaseline ? 'live_current_business_date' : 'materialized',
-            ]);
-        }
-
-        $live = $this->hourlySummaryService->liveSalesSeries($outletIds, $currentDate);
-        $liveOutlets = $this->hourlySummaryService->liveOutletCurrentHour($outletIds, $currentDate, $currentHour);
+        // ERP V5 I10: 00:00 WITA belongs to the END of the previous business date.
+        $startHour = TransactionDate::businessDayStartHour($timezone);
+        $hourElapsed = static fn (int $hour): bool => HourlyBusinessClockV5I10::hasElapsed($hour, $currentHour, $startHour);
 
         $series = [];
         $spikeHours = 0;
@@ -64,7 +53,8 @@ class OperationalHourlySalesAnalyticService
             $baseAmount = (int) ($baseRow['gross_amount_sales'] ?? 0);
             $liveAmount = (int) ($liveRow['gross_amount_sales'] ?? 0);
             $delta = $liveAmount - $baseAmount;
-            $spike = $hour <= $currentHour && $liveAmount > $baseAmount && $liveAmount > 0;
+            // ERP V5 I10: spike must follow canonical business hour, including 00:00 WITA at the END.
+            $spike = $hourElapsed($hour) && $liveAmount > $baseAmount && $liveAmount > 0;
             if ($spike) $spikeHours++;
 
             $series[] = [
@@ -77,13 +67,15 @@ class OperationalHourlySalesAnalyticService
                 'delta_amount' => $delta,
                 'delta_percent' => $baseAmount > 0 ? round(($delta / $baseAmount) * 100, 2) : null,
                 'spike' => $spike,
-                'future_hour' => $hour > $currentHour,
+                // ERP V5 I10: mark future by business-day hour order, not wall-clock numeric order.
+                'future_hour' => ! $hourElapsed($hour),
             ];
         }
 
         $baselineTotal = (int) collect($baseline)->sum('gross_amount_sales');
-        $liveToCurrent = (int) collect($live)->filter(fn ($row) => (int) ($row['hour'] ?? 0) <= $currentHour)->sum('gross_amount_sales');
-        $baselineToCurrent = (int) collect($baseline)->filter(fn ($row) => (int) ($row['hour'] ?? 0) <= $currentHour)->sum('gross_amount_sales');
+        // ERP V5 I10: cumulative gross excludes WITA closing hour until it has elapsed.
+        $liveToCurrent = (int) collect($live)->filter(fn ($row) => $hourElapsed((int) ($row['hour'] ?? 0)))->sum('gross_amount_sales');
+        $baselineToCurrent = (int) collect($baseline)->filter(fn ($row) => $hourElapsed((int) ($row['hour'] ?? 0)))->sum('gross_amount_sales');
 
         return [
             'ready' => true,
@@ -109,15 +101,14 @@ class OperationalHourlySalesAnalyticService
             'series' => $series,
             'live_outlets' => $liveOutlets,
             'meta' => [
-                'contract' => 'erp_finance_hf04_hourly_comparison_fallback',
-                'historical_source' => $useExactHistoricalFallback
-                    ? 'raw_exact_one_business_date'
-                    : ($isCurrentBaseline ? 'live_one_day_query' : 'report_hourly_sales_summaries'),
-                'live_source' => 'report_sale_business_dates + sales, bounded to current business date',
+                // ERP V5 I10: truthful source disclosure; no materialization or fallback.
+                'contract' => 'erp_v5_i10_hourly_exact_live',
+                'historical_source' => 'sales_raw_exact_business_date',
+                'live_source' => 'sales_raw_exact_current_business_date',
                 'reporting_source' => $reportingSource,
-                'hourly_materialized' => ! $useExactHistoricalFallback && ! $isCurrentBaseline,
-                'fallback_active' => $useExactHistoricalFallback,
-                'fallback_scope' => $useExactHistoricalFallback ? 'one_business_date_only' : null,
+                'hourly_materialized' => false,
+                'fallback_active' => false,
+                'fallback_scope' => null,
                 'refresh_hint_seconds' => 60,
                 'spike_rule' => 'live hourly gross amount sales > baseline hourly gross amount sales',
                 'http_backfill' => false,

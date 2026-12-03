@@ -107,13 +107,9 @@ class FundRequestController extends Controller
 
     public function store(StoreFundRequestRequest $request): JsonResponse
     {
-        $fundRequest = $this->service->createManual($request->validated(), $request->user());
-
-        return ApiResponse::ok(
-            $this->service->serialize($fundRequest, $request->user(), $this->menuCapabilities($request->user())),
-            'Draft Fund Request berhasil dibuat.',
-            201
-        );
+        // ERP-V6-I05: fail closed for new MANUAL legacy PRs. Existing legacy
+        // documents, stock automation and order integration remain untouched.
+        abort(409, 'Pengajuan Dana manual baru hanya melalui PRv2 pada chamber asal. Silakan pilih PT dan Chamber terlebih dahulu.');
     }
 
     public function show(Request $request, string $id): JsonResponse
@@ -169,9 +165,9 @@ class FundRequestController extends Controller
 
         return ApiResponse::ok(
             $this->service->serialize($fundRequest, $request->user(), $capabilities),
-            $fundRequest->request_type === FundRequest::TYPE_STOCK
-                ? 'Stock Fund Request berhasil diajukan untuk Approval SPV.'
-                : 'Fund Request berhasil diajukan untuk Approval Chamber.'
+            $fundRequest->approval_route === FundRequest::APPROVAL_SPV_OUTLET
+                ? 'Stock Fund Request otomatis diajukan untuk Approval SPV.'
+                : 'Fund Request berhasil diajukan untuk Approval Executive Chamber.'
         );
     }
 
@@ -185,12 +181,18 @@ class FundRequestController extends Controller
             $request->validated('notes'),
             $request->user(),
         );
-        $this->orders->ensureDraftFromApprovedFundRequest($fundRequest, $request->user());
+        // V18-I05-REQUEST-WITHOUT-PRICE: defer new manual request orders until reviewer stage (I08).
+        $requestOnly = (bool) data_get($fundRequest->source_payload, 'v18_i05_request_only', false);
+        if (! $requestOnly) {
+            $this->orders->ensureDraftFromApprovedFundRequest($fundRequest, $request->user());
+        }
         $fundRequest = $fundRequest->fresh();
 
         return ApiResponse::ok(
             $this->service->serialize($fundRequest, $request->user(), $this->menuCapabilities($request->user())),
-            'Approval Chamber berhasil. Draft Order canonical otomatis dibuat.'
+            $requestOnly
+                ? 'Approval Executive Chamber selesai. Request menunggu Review Purchasing sebelum Draft Order.'
+                : 'Approval Chamber berhasil. Draft Order canonical otomatis dibuat.'
         );
     }
 
@@ -214,6 +216,9 @@ class FundRequestController extends Controller
     public function generateOrder(Request $request, string $id): JsonResponse
     {
         $fundRequest = $this->visibleRequest($request, $id);
+        if ((bool) data_get($fundRequest->source_payload, 'v18_i05_request_only', false)) {
+            abort(409, 'Draft Order request V18-I05 dibuat setelah Review Purchasing pada iterasi I08.');
+        }
         $order = $this->orders->ensureDraftFromApprovedFundRequest($fundRequest, $request->user());
         $fundRequest = $fundRequest->fresh();
 

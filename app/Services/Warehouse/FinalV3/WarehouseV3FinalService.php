@@ -52,7 +52,7 @@ class WarehouseV3FinalService
         ];
 
         $logistics = [
-            'checker_prepare' => $this->countStatus('wh_v3_logistics_prepare_requests', 'warehouse_id', $warehouseId, ['queued','preparing']),
+            'checker_prepare' => $this->countStatus('wh_v3_logistics_prepare_requests', 'warehouse_id', $warehouseId, /* V5-I12-FINAL-QUEUE: count/read Ready as an open Checker */['queued','preparing','ready']),
             'delivery_open' => $this->countStatus('wh_v3_delivery_orders', 'warehouse_id', $warehouseId, ['dispatched','in_transit']),
             'gr_waiting_receipt' => $this->countStatus('wh_v3_goods_receipts', 'warehouse_id', $warehouseId, ['draft']),
             'gr_waiting_complete' => $this->countStatus('wh_v3_goods_receipts', 'warehouse_id', $warehouseId, ['submitted']),

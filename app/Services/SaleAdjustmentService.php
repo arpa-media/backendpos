@@ -48,6 +48,23 @@ class SaleAdjustmentService
             ]);
         }
 
+        if (\App\Support\VersionedVoidV4::isV4($sale)) {
+            return \Illuminate\Support\Facades\DB::transaction(function () use ($request,$decider,$note) {
+                $sale = Sale::query()->lockForUpdate()->findOrFail($request->sale_id);
+                $request = SaleCancelRequest::query()->lockForUpdate()->findOrFail($request->id);
+                if ($request->status !== SaleCancelRequest::STATUS_PENDING) throw ValidationException::withMessages(['void_items'=>['Request already decided.']]);
+                $request->setRelation('sale',$sale);
+                $request->decided_by_user_id = (string) $decider->id;
+                $request->decided_by_name = $decider->name;
+                $request->decided_at = now();
+                $request->decision_note = $note;
+                $this->applyVersionedVoid($request,$decider);
+                $request->status = SaleCancelRequest::STATUS_APPROVED;
+                $request->save();
+                return $request->refresh();
+            });
+        }
+
         $itemIds = collect($request->void_item_ids ?: [])
             ->map(fn ($id) => (string) $id)
             ->filter()
@@ -116,8 +133,65 @@ class SaleAdjustmentService
         return $request->refresh();
     }
 
+
+    /** Caller holds sale lock in transaction. Mutates only the requested V4 sale. */
+    public function applyVersionedVoid(SaleCancelRequest $request, $decider): void
+    {
+        $sale = $request->sale;
+        if (!$sale || (string) $sale->status !== SaleStatuses::PAID || $request->void_financial_snapshot !== null) {
+            throw ValidationException::withMessages(['void_items'=>['Sale not adjustable or VOID already applied.']]);
+        }
+        $sale->loadMissing(['items','payments']);
+        $snapshot = $request->void_items_snapshot ?: [];
+        $plan = \App\Support\VersionedVoidV4::plan($sale,$sale->items,$snapshot);
+        if ($sale->payments->count() !== 1 || trim($plan['payment_method_name']) === '') {
+            throw ValidationException::withMessages(['payment'=>['V4 VOID requires one recorded payment method.']]);
+        }
+        $payment = $sale->payments->first();
+        if ((int) $payment->amount - (int) $sale->change_total !== $plan['before']['grand_total']) {
+            throw ValidationException::withMessages(['payment'=>['V4 payment snapshot is inconsistent.']]);
+        }
+        foreach ($snapshot as $row) {
+            $id = (string) ($row['sale_item_id'] ?? $row['id']);
+            $item = $sale->items->first(fn ($i) => (string) $i->id === $id);
+            $qty = (int) ($row['void_qty'] ?? $row['qty']);
+            $unit = (int) $item->unit_price;
+            $remaining = (int) $item->qty - $qty;
+            if ($remaining > 0) {
+                $void = $item->replicate();
+                $item->qty = $remaining;
+                $item->line_total = $remaining * $unit;
+                $item->save();
+            } else { $void = $item; }
+            $void->qty = $qty;
+            $void->unit_price = 0;
+            $void->line_total = 0;
+            $void->original_unit_price_before_void = $unit;
+            $void->original_line_total_before_void = $unit * $qty;
+            $void->voided_at = $request->decided_at ?: now();
+            $void->voided_by_user_id = $decider?->id ? (string) $decider->id : null;
+            $void->voided_by_name = trim((string) ($decider?->name ?? '')) ?: 'Outlet PIN';
+            $void->void_reason = trim((string) ($request->reason ?: $request->decision_note ?: 'VOID approved'));
+            $void->save();
+        }
+        $after = $plan['after'];
+        foreach (['subtotal','tax_total','rounding_total','grand_total'] as $key) $sale->{$key} = $after[$key];
+        // Persist verified original basis on the first successful approval only (inside sale lock).
+        if (($sale->original_paid_pricing_snapshot ?? null) === null) $sale->original_paid_pricing_snapshot = $plan['original_paid_basis'];
+        $sale->discount_amount = $sale->discount_total = $after['discount_amount'];
+        $sale->paid_total = $after['grand_total']; $sale->change_total = 0;
+        $sale->save();
+        $payment->amount = $after['grand_total']; $payment->save();
+        $request->void_financial_snapshot = $plan;
+        $request->save();
+        $this->touchSaleSummary($sale,'versioned_void_approved');
+    }
+
     public function recalculateSaleTotals(Sale $sale): Sale
     {
+        if (\App\Support\VersionedVoidV4::isV4($sale)) {
+            throw ValidationException::withMessages(['void_items'=>['V4 requires versioned VOID snapshot.']]);
+        }
         $sale->loadMissing(['items', 'payments']);
 
         $subtotal = (int) $sale->items->sum(fn (SaleItem $item) => max(0, (int) $item->line_total));

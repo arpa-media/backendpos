@@ -73,7 +73,7 @@ Surat ini diterbitkan berdasarkan tindakan pelanggaran kedisiplinan berulang ata
 
 Berdasarkan peraturan yang telah berlaku. Maka perusahaan mengeluarkan surat peringatan sebagai langkah lanjutan dan teguran keras kepada saudara agar lebih professional lagi dalam bekerja serta mematuhi tata tertib perusahaan.
 
-Surat Peringatan ini berlaku selama ___ (____) bulan terhitung mulai tanggal _______________ s/d _______________. Apabila dalam jangka waktu tersebut saudara kembali mengulangi hal yang sama atau melakukan pelanggaran yang lain maka akan diberikan sanksi sesuai dengan kebijakan perusahaan/keputusan pimpinan.
+Surat Peringatan ini berlaku selama {{sp_validity_period}} terhitung mulai tanggal {{sp_validity_start}} s/d {{sp_validity_end}}. Apabila dalam jangka waktu tersebut saudara kembali mengulangi hal yang sama atau melakukan pelanggaran yang lain maka akan diberikan sanksi sesuai dengan kebijakan perusahaan/keputusan pimpinan.
 
 Demikian surat peringatan ini dibuat untuk dijadikan acuan melakukan introspeksi dan evaluasi. Atas perhatian Saudara, kami ucapkan terima kasih.
 TXT;

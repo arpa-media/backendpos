@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1\Finance;
 
 use App\Http\Controllers\Controller;
 use App\Services\Finance\FinancePettyCashExpensePostingService;
+use App\Services\Finance\Fz09PettyCashOutstandingService;
 use App\Services\UserManagementService;
 use App\Support\BackofficeOutletScope;
 use App\Support\FinanceOutletFilter;
@@ -33,17 +34,32 @@ class FinancePettyCashExpensePostingController extends Controller
             'page' => ['nullable', 'integer', 'min:1'],
         ]);
 
-        $scope = BackofficeOutletScope::resolve($request, FinanceOutletFilter::FILTER_ALL, true);
-        $outletIds = array_values(array_filter(array_map('strval', $scope['outlet_ids'] ?? [])));
+        $outletIds = $this->financeReadOutletIds();
 
         $payload = $this->service->list($validated, $outletIds);
+        // ERP-FZ09:READONLY-OUTSTANDING — existing view permission and outlet scope; no new route/grant.
+        // The read model never stages journals. Source actions still pass I18's
+        // own server-side access checks and bank-evidence requirements.
+        $outstanding = app(Fz09PettyCashOutstandingService::class);
+        $payload['topups'] = $outstanding->topups($validated, $outletIds);
+        $i18Expense = $outstanding->expenseEventStatuses(array_column($payload['data'], 'id'));
+        $actionScope = BackofficeOutletScope::resolve($request, FinanceOutletFilter::FILTER_ALL, true);
+        $actionIds = array_values(array_map('strval', $actionScope['outlet_ids'] ?? []));
+        $canPost = $this->hasCapability($request, 'finance.expense_report.post', 'can_edit');
+        foreach ($payload['data'] as &$item) {
+            $item['i18_status'] = $i18Expense[(string) $item['id']] ?? null;
+            $item['can_post'] = $canPost && $item['posting_status'] === 'UNPOSTED'
+                && $item['i18_status'] === null
+                && in_array((string)$item['outlet_id'], $actionIds, true);
+        }
+        unset($item);
         $payload['scope'] = [
-            'label' => (string) ($scope['label'] ?? 'All Outlet'),
+            'label' => 'Seluruh PT / Outlet (baca)',
             'outlet_ids' => $outletIds,
             'outlets' => $this->outletOptions($outletIds),
         ];
         $payload['capabilities'] = [
-            'can_post' => $this->hasCapability($request, 'finance.expense_report.post', 'can_edit'),
+            'can_post' => $canPost,
         ];
 
         return response()->json(['data' => $payload]);
@@ -62,11 +78,10 @@ class FinancePettyCashExpensePostingController extends Controller
             'page' => ['nullable', 'integer', 'min:1'],
         ]);
 
-        $scope = BackofficeOutletScope::resolve($request, FinanceOutletFilter::FILTER_ALL, true);
-        $outletIds = array_values(array_filter(array_map('strval', $scope['outlet_ids'] ?? [])));
+        $outletIds = $this->financeReadOutletIds();
         $payload = $this->service->recap($validated, $outletIds);
         $payload['scope'] = [
-            'label' => (string) ($scope['label'] ?? 'All Outlet'),
+            'label' => 'Seluruh PT / Outlet (baca)',
             'outlet_ids' => $outletIds,
             'outlets' => $this->outletOptions($outletIds),
         ];
@@ -85,7 +100,7 @@ class FinancePettyCashExpensePostingController extends Controller
                 $request->user()?->getAuthIdentifier() ? (string) $request->user()->getAuthIdentifier() : null,
                 array_values(array_filter(array_map('strval', $scope['outlet_ids'] ?? []))),
             );
-            return response()->json(['data' => $result, 'message' => 'Petty Cash berhasil diposting ke General Posting.']);
+            return response()->json(['data' => $result, 'message' => 'Petty Cash masuk General Posting DRAFT. Belum memengaruhi General Ledger.']);
         } catch (InvalidArgumentException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
         }
@@ -107,7 +122,7 @@ class FinancePettyCashExpensePostingController extends Controller
                 $request->user()?->getAuthIdentifier() ? (string) $request->user()->getAuthIdentifier() : null,
                 array_values(array_filter(array_map('strval', $scope['outlet_ids'] ?? []))),
             );
-            return response()->json(['data' => $result, 'message' => "Posting bulk selesai: {$result['success']} berhasil, {$result['failed']} gagal."]);
+            return response()->json(['data' => $result, 'message' => "Draft GP selesai: {$result['success']} berhasil, {$result['failed']} gagal. Belum POST GL."]);
         } catch (InvalidArgumentException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
         }
@@ -152,5 +167,15 @@ class FinancePettyCashExpensePostingController extends Controller
                 'name' => (string) ($row->name ?? ''),
                 'label' => trim(((string) ($row->code ?? '')).' · '.((string) ($row->name ?? '')), ' ·'),
             ])->all();
+    }
+
+    private function financeReadOutletIds(): array
+    {
+        // VIEW access has already been checked. Mutation still uses
+        // BackofficeOutletScope inside post()/bulkPost().
+        return \Illuminate\Support\Facades\DB::table('finance_outlet_company_mappings as m')
+            ->join('outlets as o', 'o.id', '=', 'm.outlet_id')
+            ->where('m.is_active', true)->where('o.is_active', true)
+            ->pluck('m.outlet_id')->map(fn($id)=>(string)$id)->unique()->values()->all();
     }
 }

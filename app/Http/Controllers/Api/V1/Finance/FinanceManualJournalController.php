@@ -104,37 +104,17 @@ class FinanceManualJournalController extends Controller
 
     public function store(Request $request)
     {
-        $payload = $this->validatedPayload($request);
-        try {
-            $id = $this->journalService->createManual($payload, $request->user()?->id);
-            return ApiResponse::ok(['id' => $id], 'Draft Manual Journal berhasil dibuat.', 201);
-        } catch (InvalidArgumentException $e) {
-            return ApiResponse::error($e->getMessage(), 'JOURNAL_VALIDATION_FAILED', 422);
-        }
+        return ApiResponse::error('Pembuatan draft Manual Journal legacy ditutup. Gunakan Manual Journal CoA V11 melalui General Posting DRAFT.', 'F12C_LEGACY_MANUAL_STAGE_LOCKED', 409);
     }
 
     public function update(Request $request, string $id)
     {
-        $payload = $this->validatedPayload($request);
-        try {
-            $id = $this->journalService->updateManual($id, $payload, $request->user()?->id);
-            return ApiResponse::ok(['id' => $id], 'Draft Manual Journal berhasil diperbarui.');
-        } catch (InvalidArgumentException $e) {
-            return ApiResponse::error($e->getMessage(), 'JOURNAL_UPDATE_FAILED', 422);
-        }
+        return ApiResponse::error('Pengubahan draft Manual Journal legacy ditutup. Historis tetap dapat dilihat/dihapus sesuai permission.', 'F12C_LEGACY_MANUAL_STAGE_LOCKED', 409);
     }
 
     public function post(Request $request, string $id)
     {
-        try {
-            $result = $this->unifiedManual->postDraft($id, $request->user()?->id);
-            return ApiResponse::ok(
-                ['id' => $id] + $result,
-                'Manual Journal berhasil diposting melalui General Posting. Draft manual dipindahkan ke audit layer General Posting.'
-            );
-        } catch (InvalidArgumentException $e) {
-            return ApiResponse::error($e->getMessage(), 'JOURNAL_POST_FAILED', 422);
-        }
+        return ApiResponse::error('POST Manual Journal legacy ditutup. GP V11 native masih DRAFT sampai cutover resmi.', 'F12C_LEGACY_MANUAL_POST_LOCKED', 409);
     }
 
     public function reverse(Request $request, string $id)

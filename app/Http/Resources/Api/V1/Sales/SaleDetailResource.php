@@ -44,6 +44,7 @@ class SaleDetailResource extends JsonResource
             'printed_cashier_name' => ($s->printed_cashier_name ?? null) ? (string) $s->printed_cashier_name : (string) ($s->cashier_name ?? ''),
             'printed_at' => optional($s->printed_at)->toISOString(),
             'channel' => (string) $s->channel,
+            'pricing_rule_version' => $s->pricing_rule_version,
             'online_order_source' => $s->online_order_source ? (string) $s->online_order_source : null,
             'status' => (string) $s->status,
 

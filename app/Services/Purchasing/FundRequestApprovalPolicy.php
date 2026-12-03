@@ -4,6 +4,7 @@ namespace App\Services\Purchasing;
 
 use App\Models\Purchasing\FundRequest;
 use App\Models\User;
+use App\Services\Security\ErpFixV1I10MatrixAuthority;
 use App\Support\Auth\UserAuthContextResolver;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -18,26 +19,42 @@ class FundRequestApprovalPolicy
     public function evaluate(User $user, FundRequest $request): array
     {
         $identity = $this->identity($user);
-        $isAdmin = $this->isAdministrator($user);
+        $authority = app(ErpFixV1I10MatrixAuthority::class);
         $allowed = false;
         $reason = null;
 
-        if ($isAdmin) {
-            $allowed = true;
+        $v17Context = null;
+        // Guard first: legacy admin/name/permission bypass must not approve a governed TKJ Chamber.
+        if ($request->approval_route === FundRequest::APPROVAL_EXECUTIVE
+            && V17ExecutiveApprovalGuard::isGovernedChamber((string) $request->chamber_code)) {
+            $v17Decision = app(V17ExecutiveApprovalGuard::class)->evaluate($user, $request);
+            $allowed = (bool) $v17Decision['allowed'];
+            $reason = $v17Decision['reason'];
+            $v17Context = $v17Decision['context'];
         } elseif ($request->approval_route === FundRequest::APPROVAL_EXECUTIVE) {
             $actorChamber = $this->normalizeChamber((string) ($identity['chamber_name'] ?? ''));
             $requestChamber = $this->normalizeChamber((string) $request->chamber_code);
-            $allowed = $user->can('purchasing.fund_request.approve_chamber')
-                || $user->can('purchasing.fund_request.approve_executive') // legacy override
-                || ($actorChamber !== '' && $actorChamber === $requestChamber);
+            // V18-I05-REQUEST-WITHOUT-PRICE: chamber membership alone must never approve.
+            // Legacy route requires the explicit stage permission in Matrix AND
+            // its canonical web Spatie materialization; role/name is never enough.
+            $isSameChamber = $actorChamber !== '' && $actorChamber === $requestChamber;
+            $hasApprovalPermission = $authority->hasMatrixPermission($user, 'purchasing.fund_request.approve_chamber')
+                || $authority->hasMatrixPermission($user, 'purchasing.fund_request.approve_executive');
+            $hasScope = $authority->hasDocumentScope($user, $request->company_code, $request->outlet_id,
+                $request->request_date?->toDateString());
+            $allowed = $hasApprovalPermission && $hasScope
+                && ($isSameChamber || $authority->isAdministrator($user));
             if (! $allowed) {
-                $reason = 'Approval Chamber hanya dapat dilakukan oleh user pada Chamber yang sama dengan pengajuan.';
+                $reason = ! $hasApprovalPermission
+                    ? 'Permission approval legacy belum aktif pada Access Matrix dan Spatie web.'
+                    : (! $hasScope ? 'Scope PT/outlet pengajuan tidak sesuai assignment akun.'
+                        : 'Approval hanya untuk Chamber yang sama atau ADMIN/DEFAULT yang memiliki permission tahap ini.');
             }
         } elseif ($request->approval_route === FundRequest::APPROVAL_SPV_OUTLET) {
             $context = $this->authContextResolver->resolve($user);
             $resolvedOutletId = (string) ($context['resolved_outlet_id'] ?? '');
             $isMatchingOutlet = $resolvedOutletId !== '' && $resolvedOutletId === (string) $request->outlet_id;
-            $isSpv = $this->isSpv($user, $identity);
+            $isSpv = $authority->hasMatrixPermission($user, 'purchasing.fund_request.approve_stock');
 
             $allowed = $isSpv && $isMatchingOutlet;
             if (! $allowed) {
@@ -57,6 +74,7 @@ class FundRequestApprovalPolicy
                 ? 'SPV Outlet'
                 : ('Chamber ' . $this->chamberLabel((string) $request->chamber_code)),
             'actor_identity' => $identity,
+            'v17_approval_context' => $v17Context,
         ];
     }
 
@@ -104,8 +122,14 @@ class FundRequestApprovalPolicy
 
     private function normalizeChamber(string $value): string
     {
-        $code = strtoupper((string) preg_replace('/[^A-Z0-9]+/', '_', trim($value)));
-        return trim($code, '_');
+        $code = trim((string) preg_replace('/[^A-Z0-9]+/', '_', strtoupper(trim($value))), '_');
+        return match ($code) {
+            'OPERASIONAL', 'OPERATIONS', 'OPERATION', 'OPERATIONAL_CHAMBER', 'CHAMBER_OPERATIONAL' => 'OPERATIONAL',
+            'HUMAN_RESOURCES', 'HR', 'HRD', 'CHAMBER_HR' => 'HUMAN_RESOURCE',
+            'GENERAL_AFFAIRS', 'GA', 'CHAMBER_GA' => 'GENERAL_AFFAIR',
+            'BRANDING' => 'BRAND',
+            default => $code,
+        };
     }
 
     private function chamberLabel(string $value): string
@@ -114,30 +138,4 @@ class FundRequestApprovalPolicy
         return $code === '' ? '-' : ucwords(strtolower(str_replace('_', ' ', $code)));
     }
 
-    /** @param array<string, mixed> $identity */
-    private function isSpv(User $user, array $identity): bool
-    {
-        if ($user->can('purchasing.fund_request.approve_stock')) {
-            return true;
-        }
-
-        $haystack = strtoupper(implode(' ', array_filter([
-            (string) ($identity['division_name'] ?? ''),
-            (string) ($identity['position_name'] ?? ''),
-            (string) ($identity['role_title'] ?? ''),
-        ])));
-
-        return preg_match('/(^|\s)SPV(\s|$)/', $haystack) === 1
-            || str_contains($haystack, 'SUPERVISOR');
-    }
-
-    private function isAdministrator(User $user): bool
-    {
-        $seedAdmin = trim((string) config('pos.seed_admin.nisj', '10012501000'));
-        if ($seedAdmin !== '' && (string) $user->nisj === $seedAdmin) {
-            return true;
-        }
-
-        return $user->hasAnyRole(['admin', 'administrator', 'super-admin', 'superadmin']);
-    }
 }

@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use App\Support\CanonicalPaymentC02;
+
 use App\Models\Sale;
 use App\Models\SaleCancelRequest;
 use App\Services\CashierAlignedSaleScopeService;
@@ -188,13 +190,14 @@ class ReportService
         string $idColumn = 'sales.id',
         string $saleNumberColumn = 'sale_number',
         string $createdAtColumn = 'created_at',
+        bool $forceRaw = false,
     ): string {
         $outletIds = array_values(array_unique(array_filter(array_map('strval', $scopeOutletIds))));
         if ($outletIds === [] && filled($outletId)) {
             $outletIds = [(string) $outletId];
         }
 
-        if ($outletIds !== []) {
+        if (!$forceRaw && $outletIds !== []) {
             $covered = $this->cashierAlignedSaleScope->coveredSaleIdsSubquery(
                 $outletIds,
                 $window['requested_from']->toDateString(),
@@ -983,57 +986,12 @@ class ReportService
 
     private function resolveSalePaymentMethodName(Sale $sale, $payment = null): string
     {
-        $candidate = null;
-
-        if ($payment) {
-            $candidate = $payment->paymentMethod->name ?? null;
-            if (!$candidate) {
-                $candidate = $payment->payment_method_name ?? null;
-            }
-        }
-
-        if (!$candidate) {
-            $candidate = $sale->payment_method_name ?? null;
-        }
-
-        return (string) ($candidate ?: '-');
-    }
-
-    private function isCashPaymentMethodName(?string $name): bool
-    {
-        $normalized = mb_strtolower(trim((string) $name));
-
-        if ($normalized === '') {
-            return false;
-        }
-
-        return str_contains($normalized, 'cash') || str_contains($normalized, 'tunai');
+        return CanonicalPaymentC02::name($sale, $payment);
     }
 
     private function resolvePaymentSnapshotAmount(Sale $sale, $payment = null): int
     {
-        $paymentName = $this->resolveSalePaymentMethodName($sale, $payment);
-        $amount = (int) ($payment?->amount ?? 0);
-        $changeTotal = max(0, (int) ($sale->change_total ?? 0));
-
-        if ($payment && $amount > 0) {
-            if ($this->isCashPaymentMethodName($paymentName) && $changeTotal > 0) {
-                return max(0, $amount - $changeTotal);
-            }
-
-            return $amount;
-        }
-
-        if (($sale->grand_total ?? 0) > 0) {
-            return (int) $sale->grand_total;
-        }
-
-        $paidTotal = (int) ($sale->paid_total ?? 0);
-        if ($this->isCashPaymentMethodName($paymentName) && $changeTotal > 0) {
-            return max(0, $paidTotal - $changeTotal);
-        }
-
-        return $paidTotal;
+        return CanonicalPaymentC02::amount($sale, $payment);
     }
 
     private function summarizePaymentMethods($sales): array
@@ -1084,7 +1042,7 @@ class ReportService
 
     private function cashierReportAdjustmentRequests(array $params, ?string $outletId, array $window, string $timezone, array $scopeOutletIds, bool $withItems = true)
     {
-        $relations = ['sale.payments.paymentMethod', 'sale.outlet'];
+        $relations = ['sale.payments.paymentMethod' => fn ($query) => $query->withTrashed(), 'sale.outlet'];
         if ($withItems) {
             $relations[] = 'sale.items';
         }
@@ -1103,6 +1061,7 @@ class ReportService
                     'sales.id',
                     'sale_number',
                     'created_at',
+                    (bool) ($params['c03_force_raw'] ?? false),
                 );
 
                 if (count($scopeOutletIds) === 1) {
@@ -1196,6 +1155,13 @@ class ReportService
 
     private function voidRequestFinancialAmount(SaleCancelRequest $request): int
     {
+        if (\App\Support\VersionedVoidV4::isV4($request->sale)) {
+            $snapshot = $request->void_financial_snapshot;
+            if (!is_array($snapshot) || ($snapshot['version'] ?? null) !== 4 || !isset($snapshot['void_total'])) {
+                throw new \RuntimeException('Approved V4 VOID missing financial snapshot: '.$request->id);
+            }
+            return (int) $snapshot['void_total'];
+        }
         $voidSubtotal = $this->voidRequestAmount($request);
         if ($voidSubtotal <= 0 || ! $request->sale) {
             return $voidSubtotal;
@@ -1302,12 +1268,27 @@ class ReportService
     {
         $voidAmounts = $this->approvedVoidAmountsBySale($requests);
         $voidQtyBySale = $this->approvedVoidQtyBySaleAndItem($requests);
+        $versionedTotals = [];
+        foreach ($requests as $request) {
+            if ((string) $request->request_type !== SaleCancelRequest::REQUEST_TYPE_VOID || !\App\Support\VersionedVoidV4::isV4($request->sale)) continue;
+            $id = (string) $request->sale_id;
+            $versionedTotals[$id] ??= ['void_total'=>0,'void_items_total'=>0];
+            $versionedTotals[$id]['void_total'] += $this->voidRequestFinancialAmount($request);
+            $versionedTotals[$id]['void_items_total'] += (int) $request->void_financial_snapshot['void_items_total'];
+        }
 
-        if (empty($voidAmounts) && empty($voidQtyBySale)) {
+        if (empty($voidAmounts) && empty($voidQtyBySale) && empty($versionedTotals)) {
             return $sales;
         }
 
-        return $sales->map(function (Sale $sale) use ($voidAmounts, $voidQtyBySale) {
+        return $sales->map(function (Sale $sale) use ($voidAmounts, $voidQtyBySale, $versionedTotals) {
+            $versioned = $versionedTotals[(string) $sale->id] ?? null;
+            if ($versioned !== null) {
+                $sale->setAttribute('report_void_total',$versioned['void_total']);
+                $sale->setAttribute('report_void_item_total',$versioned['void_items_total']);
+                $sale->setAttribute('report_original_grand_total',(int) $sale->grand_total + $versioned['void_total']);
+                return $sale; // already materialized; snapshot amounts are audit metadata only
+            }
             // Newer approve-void flow physically splits sale_items into:
             // - remaining paid qty with normal price
             // - voided qty with unit_price/line_total = 0
@@ -1409,6 +1390,14 @@ class ReportService
                 continue;
             }
 
+            if ($kind === 'void_bill' && \App\Support\VersionedVoidV4::isV4($sale)) {
+                $name = (string) $request->void_financial_snapshot['payment_method_name'];
+                $key = $kind . ':' . $name;
+                $totals[$key] ??= ['name'=>$prefix.' - '.$name,'payment_method_name'=>$name,'total'=>0,'transaction_count'=>0,'kind'=>$kind];
+                $totals[$key]['total'] += $requestAmount;
+                $totals[$key]['transaction_count'] += 1;
+                continue;
+            }
             $payments = $sale->payments ?? collect();
             if ($payments instanceof \Illuminate\Support\Collection && $payments->isNotEmpty()) {
                 foreach ($payments as $payment) {
@@ -1498,7 +1487,7 @@ class ReportService
             'transaction_count' => $sorted->count(),
             'grand_total' => (int) $sorted->sum('grand_total'),
             'paid_total' => (int) $sorted->sum('paid_total'),
-            'items_sold' => (int) $sorted->sum(fn ($sale) => $sale->items->sum('qty')),
+            'items_sold' => (int) $sorted->sum(fn ($sale) => (\App\Support\VersionedVoidV4::isV4($sale) ? $sale->items->whereNull('voided_at')->sum('qty') : $sale->items->sum('qty'))),
             'first_transaction_at' => $firstLocalIso ? TransactionDate::formatLocal($firstLocalIso, $timezone) : null,
             'first_transaction_date' => $firstLocalIso ? TransactionDate::formatLocal($firstLocalIso, $timezone, 'Y-m-d') : null,
             'first_transaction_time' => $firstLocalIso ? TransactionDate::formatLocal($firstLocalIso, $timezone, 'H:i') : null,
@@ -1634,6 +1623,7 @@ class ReportService
                 'id' => (string) $payment->id,
                 'payment_method_id' => $payment->payment_method_id ? (string) $payment->payment_method_id : null,
                 'payment_method_name' => $this->resolveSalePaymentMethodName($sale, $payment),
+                'payment_method_type' => CanonicalPaymentC02::rowType($sale, $payment),
                 'amount' => $this->resolvePaymentSnapshotAmount($sale, $payment),
                 'reference' => $payment->reference,
             ])->values()->all(),
@@ -1671,7 +1661,7 @@ class ReportService
         );
 
         $salesQuery = Sale::query()
-            ->with(['items', 'payments.paymentMethod'])
+            ->with(['items', 'payments.paymentMethod' => fn ($query) => $query->withTrashed()])
             ->where('status', '=', 'PAID');
 
         $scopeStrategy = $this->applyCashierHistoricalScope(
@@ -1718,7 +1708,7 @@ class ReportService
             'grand_total' => (int) $sales->sum('grand_total'),
             'paid_total' => (int) $sales->sum('paid_total'),
             'change_total' => (int) $sales->sum('change_total'),
-            'items_sold' => (int) $sales->sum(fn ($sale) => $sale->items->sum('qty')),
+            'items_sold' => (int) $sales->sum(fn ($sale) => (\App\Support\VersionedVoidV4::isV4($sale) ? $sale->items->whereNull('voided_at')->sum('qty') : $sale->items->sum('qty'))),
             'payment_methods' => [
                 ...$this->summarizePaymentMethods($sales),
                 ...$this->summarizeCancelVoidPaymentMethods($adjustmentRequests),
@@ -1785,6 +1775,8 @@ class ReportService
     public function cashierReconciliationSnapshot(array $params, ?string $outletId): array
     {
         $params = $this->normalizeCashierReportParams($params, $outletId);
+        // C03: do not depend on materialized coverage for a financial source fingerprint.
+        $params['c03_force_raw'] = true;
         $scopeOutletIds = array_values(array_filter(array_map('strval', $params['scope_outlet_ids'] ?? [])));
         $timezone = !empty($params['scope_timezone']) ? (string) $params['scope_timezone'] : $this->resolveTimezone($outletId);
         $window = $this->resolveCashierReportBusinessWindow(
@@ -1794,12 +1786,13 @@ class ReportService
         );
 
         $salesQuery = Sale::query()
-            ->with(['payments.paymentMethod'])
+            ->with(['payments.paymentMethod' => fn ($query) => $query->withTrashed()])
             ->where('status', '=', 'PAID')
             // Keep this list limited to physical columns that exist in the canonical sales table.
             // Derived/report-only fields are resolved from relations or calculated in memory.
             ->select([
                 'id','sale_number','outlet_id','cashier_id','status','created_at',
+                'payment_method_name','payment_method_type',
                 'subtotal','discount_total','tax_total','service_charge_total','rounding_total',
                 'grand_total','paid_total','change_total','marking',
             ]);
@@ -1814,6 +1807,7 @@ class ReportService
             $outletId,
             $window,
             $timezone,
+            forceRaw: true,
         );
 
         if (count($scopeOutletIds) === 1) {
@@ -1859,7 +1853,11 @@ class ReportService
 
         $rows = $sales->map(function (Sale $sale) use ($timezone): array {
             return [
+                // ERP-FZ07:SALE-DETAIL-SOURCE — reuse existing canonical cashier window and void rules.
                 'id' => (string) $sale->id,
+                'sale_number' => (string) ($sale->sale_number ?? ''),
+                'subtotal' => (int) ($sale->subtotal ?? 0),
+                'service_charge_total' => (int) ($sale->service_charge_total ?? 0),
                 'created_at' => TransactionDate::formatSaleLocal(
                     $this->rawCreatedAtValue($sale),
                     $timezone,
@@ -1873,9 +1871,11 @@ class ReportService
                 'payments' => $sale->payments->map(fn ($payment) => [
                     'payment_method_id' => $payment->payment_method_id ? (string) $payment->payment_method_id : null,
                     'payment_method_name' => $this->resolveSalePaymentMethodName($sale, $payment),
+                'payment_method_type' => CanonicalPaymentC02::rowType($sale, $payment),
                     'amount' => $this->resolvePaymentSnapshotAmount($sale, $payment),
                 ])->values()->all(),
                 'payment_method_name' => $this->resolveSalePaymentMethodName($sale),
+                'payment_method_type' => CanonicalPaymentC02::rowType($sale),
             ];
         })->values()->all();
 
@@ -1913,7 +1913,7 @@ class ReportService
         );
 
         $salesQuery = Sale::query()
-            ->with(['payments.paymentMethod'])
+            ->with(['payments.paymentMethod' => fn ($query) => $query->withTrashed()])
             ->where('status', '=', 'PAID')
             ->select([
                 'id', 'sale_number', 'outlet_id', 'cashier_id', 'cashier_name', 'status', 'created_at',

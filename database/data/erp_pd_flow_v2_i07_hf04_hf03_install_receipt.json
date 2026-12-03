@@ -1,0 +1,9 @@
+{
+  "contract": "ERP-PD-FLOW-V2-I07-HF04-HF03",
+  "status": "APPLIED",
+  "created": [
+    "backend/app/Services/ErpV11/ErpPdFlowV2I07Hf04Hf03ApbHybridCoaService.php",
+    "backend/app/Console/Commands/ErpPdFlowV2I07Hf04Hf03ApbHybridCoaCommand.php",
+    "backend/database/data/erp_pd_flow_v2_i07_hf04_hf03_apb_hybrid_resolutions.json"
+  ]
+}

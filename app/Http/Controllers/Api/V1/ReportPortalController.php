@@ -78,18 +78,9 @@ class ReportPortalController extends Controller
             return ApiResponse::error($scope['message'], $scope['error_code'], $scope['status'], [], $scope['data'] ?? null);
         }
 
+        // ERP-V5-I15: export uses the exact, read-only Ledger sale scope.
+        // A missing materialization snapshot must not block a valid CSV download.
         $validated = $request->validated();
-        $reportingSource = $this->analyticsService->reportingStatus($scope, $validated);
-        if (! ($reportingSource['ready'] ?? false)) {
-            return ApiResponse::error(
-                'Data report historis belum selesai dimaterialisasi. Untuk 5 hari terbaru sistem otomatis fallback Live.',
-                'REPORT_DAILY_SUMMARY_NOT_READY',
-                409,
-                [],
-                ['reporting_source' => $reportingSource],
-            );
-        }
-
         $csv = $this->analyticsService->summaryCsv($scope, $validated);
 
         return response($csv['content'] ?? '', 200, [

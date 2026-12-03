@@ -23,6 +23,8 @@ class StockSkuSpreadsheetService
         'notes',
         'sku_type',
         'is_active',
+        // ERP V5 I07: appended to retain old XLSX column positions.
+        'method',
     ];
 
     public function __construct(private readonly SimpleXlsxService $xlsx)
@@ -78,8 +80,10 @@ class StockSkuSpreadsheetService
                     ['3', 'category_code harus memakai code atau nama dari worksheet MASTER CATEGORY yang aktif.'],
                     ['4', 'uom_code harus memakai code atau nama dari worksheet MASTER UOM yang aktif.'],
                     ['5', 'barcode boleh kosong tetapi tidak boleh dipakai oleh SKU lain.'],
-                    ['6', 'sku_type opsional: bar atau kitchen; kosong berarti belum diklasifikasikan.'],
-                    ['7', 'is_active menerima TRUE/FALSE, 1/0, AKTIF/NONAKTIF, atau YA/TIDAK.'],
+                    ['6', 'sku_type opsional: bar, kitchen, atau utensils; kosong berarti belum diklasifikasikan.'],
+                    // ERP V5 I07: blank method on existing XLSX preserves existing classification.
+                    ['7', 'method opsional: WH (Warehouse; default) atau OS (Outlet Shopping).'],
+                    ['8', 'is_active menerima TRUE/FALSE, 1/0, AKTIF/NONAKTIF, atau YA/TIDAK.'],
                     ['7', 'Tidak ada baris contoh statis. Baris contoh RAW pada template v1 telah dihapus karena dapat gagal jika master RAW tidak tersedia.'],
                 ],
             ],
@@ -99,6 +103,8 @@ class StockSkuSpreadsheetService
                 (string) ($sku->notes ?? ''),
                 (string) ($sku->sku_type ?? ''),
                 $sku->is_active ? 'TRUE' : 'FALSE',
+                // ERP V5 I07: export exact current method; round-trip import is safe.
+                (string) ($sku->method ?: 'WH'),
             ];
         }
 
@@ -209,8 +215,20 @@ class StockSkuSpreadsheetService
             }
             if (array_key_exists('sku_type', $data)) {
                 $type = strtolower(trim((string) $data['sku_type']));
-                if ($type !== '' && ! in_array($type, ['bar', 'kitchen'], true)) $errors[] = $this->errorRow($line, $code, 'sku_type', 'Hanya bar atau kitchen.');
+                // ERP V5 I07: utensils is a supported SKU type in direct XLSX import.
+                if ($type !== '' && ! in_array($type, ['bar', 'kitchen', 'utensils'], true)) $errors[] = $this->errorRow($line, $code, 'sku_type', 'Gunakan bar, kitchen, atau utensils.');
                 else $attributes['sku_type'] = $type === '' ? null : $type;
+            }
+            // ERP V5 I07: imported method absent/blank cannot silently reset an existing OS SKU.
+            if (array_key_exists('method', $data)) {
+                $method = mb_strtoupper(trim((string) $data['method']));
+                if ($method !== '' && ! in_array($method, ['WH', 'OS'], true)) {
+                    $errors[] = $this->errorRow($line, $code, 'method', 'Gunakan WH atau OS.');
+                } elseif ($method !== '') {
+                    $attributes['method'] = $method;
+                } elseif (! $existing) {
+                    $attributes['method'] = 'WH';
+                }
             }
             if (array_key_exists('is_active', $data)) {
                 $boolean = $this->booleanValue($data['is_active']);
@@ -352,6 +370,8 @@ class StockSkuSpreadsheetService
             'notes' => ['notes', 'note', 'catatan'],
             'is_active' => ['is_active', 'aktif', 'status aktif', 'status'],
             'sku_type' => ['sku_type', 'type', 'tipe', 'bar kitchen'],
+            // ERP V5 I07: accept method aliases from Excel worksheets.
+            'method' => ['method', 'sku method', 'metode', 'metode sku', 'wh os'],
         ];
         $lookup = [];
         foreach ($aliases as $canonical => $values) {

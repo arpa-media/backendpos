@@ -129,9 +129,9 @@ class SalesController extends Controller
 
     public function show(Request $request, string $id)
     {
-        if (!$request->user()?->can('sale.view') && !$request->user()?->can('pos.checkout')) {
-            return ApiResponse::error('User does not have the right permissions.', 'FORBIDDEN', 403);
-        }
+        // ERP V11 I01: authorization is enforced by
+        // permission_or_snapshot:sale.view,pos.checkout at the API route.
+        // Do not re-reject a user with a valid Access Matrix view grant here.
 
         $sale = $this->scopedSaleQuery($request)
             ->where('id', $id)

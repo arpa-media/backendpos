@@ -20,6 +20,8 @@ class StockSku extends Model
         'base_uom_id',
         'name',
         'sku_type',
+        // ERP V5 I07: method controls routing of *future* recommendations (I08).
+        'method',
         'barcode',
         'notes',
         'is_active',

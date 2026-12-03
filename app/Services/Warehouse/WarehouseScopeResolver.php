@@ -4,6 +4,7 @@ namespace App\Services\Warehouse;
 
 use App\Models\Outlet;
 use App\Models\User;
+use App\Services\Security\ErpFixV1I10MatrixAuthority;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Validation\ValidationException;
@@ -34,7 +35,7 @@ class WarehouseScopeResolver
 
         $assignedWarehouse = $this->assignedWarehouse($user);
         $roleCode = strtoupper(trim((string) ($user->accessAssignment?->role?->code ?? '')));
-        $isAdmin = $this->isAdministrator($user, $roleCode);
+        $isAdmin = app(ErpFixV1I10MatrixAuthority::class)->canAdjustWarehouseScope($user);
         $isWarehouseRole = $roleCode === 'WAREHOUSE' || $user->hasAnyRole(['warehouse']);
 
         $locked = ! $isAdmin && ($assignedWarehouse !== null || $isWarehouseRole);
@@ -92,15 +93,6 @@ class WarehouseScopeResolver
         return $outlet !== null
             && strtolower(trim((string) $outlet->type)) === 'warehouse'
             && (bool) $outlet->is_active;
-    }
-
-    private function isAdministrator(User $user, string $roleCode): bool
-    {
-        $seedAdminNisj = trim((string) config('pos.seed_admin.nisj', '10012501000'));
-
-        return $roleCode === 'ADMIN'
-            || $user->hasAnyRole(['admin', 'administrator', 'superadmin', 'super-admin'])
-            || ($seedAdminNisj !== '' && (string) $user->nisj === $seedAdminNisj);
     }
 
     private function emptyPayload(): array

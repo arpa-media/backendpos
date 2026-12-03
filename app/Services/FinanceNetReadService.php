@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use App\Support\CanonicalPaymentC02;
+
 use App\Models\SaleCancelRequest;
 use App\Support\TransactionDate;
 use Illuminate\Support\Collection;
@@ -51,9 +53,11 @@ class FinanceNetReadService
                 's.payment_method_type',
                 's.channel',
                 'pm.name as payment_method_name_db',
+                'pm.type as payment_method_type_db',
                 'sp.amount as payment_amount',
                 'rsbd.marking',
             ])
+            ->selectRaw(CanonicalPaymentC02::rowTypeSql().' as c02_payment_type')
             ->get();
 
         if ($rows->isEmpty()) {
@@ -99,6 +103,8 @@ class FinanceNetReadService
             ->all();
         $materializedVoidSaleIds = array_fill_keys($materializedVoidSaleIds, true);
 
+        $splitVoidSaleIds = $rows->groupBy('sale_id')->filter(fn ($group) => $group->count() > 1)->keys()->map(fn ($id) => (string) $id)->all();
+        $splitVoidSaleSet = array_fill_keys($splitVoidSaleIds, true);
         $adjustments = [];
         $seen = [];
 
@@ -151,7 +157,7 @@ class FinanceNetReadService
             $isMarked = (int) ($row->marking ?? 0) === 1;
             $paymentBucket = $this->bucketKeyForPayment(
                 (string) ($row->payment_method_name_db ?? $row->payment_method_name ?? ''),
-                (string) ($row->payment_method_type ?? '')
+                (string) ($row->c02_payment_type ?? '')
             );
             $channelBucket = $this->channelKeyForVoid((string) ($row->channel ?? ''));
 
@@ -159,11 +165,13 @@ class FinanceNetReadService
                 $adjustments[$outletId] = $this->emptyAdjustment();
             }
 
+            if (isset($splitVoidSaleSet[$saleId])) $adjustments[$outletId]['ambiguous_split_void'] = true;
             $adjustments[$outletId]['gross_sales'] += $voidGross;
             $adjustments[$outletId]['discount'] += $discountAdjustment;
             $adjustments[$outletId]['net_sales'] += $voidNet;
             $adjustments[$outletId]['tax'] += $taxAdjustment;
             $adjustments[$outletId]['total_collected'] += $totalAdjustment;
+            if (($row->c02_payment_type ?? '') === 'CASH') $adjustments[$outletId]['cash_adjustment'] += $totalAdjustment;
             $adjustments[$outletId]['void_item_count'] += 1;
             $adjustments[$outletId]['void_request_ids'][(string) ($row->request_id ?? '')] = true;
 
@@ -285,7 +293,7 @@ class FinanceNetReadService
         if (isset($payload['metrics']['cash_sales'])) {
             $cashAdjustment = 0;
             foreach ($adjustments as $adjustment) {
-                $cashAdjustment += (int) ($adjustment['payment_buckets']['cash'] ?? 0);
+                $cashAdjustment += (int) ($adjustment['cash_adjustment'] ?? 0);
             }
             $payload['metrics']['cash_sales'] = max(0, (int) ($payload['metrics']['cash_sales'] ?? 0) - $cashAdjustment);
         }
@@ -302,7 +310,7 @@ class FinanceNetReadService
                     $row['gross_sales'] = max(0, (int) ($row['gross_sales'] ?? 0) - (int) ($adjustment['gross_sales'] ?? 0));
                     $row['marking_gross_sales'] = max(0, (int) ($row['marking_gross_sales'] ?? 0) - (int) ($adjustment['marking_gross_sales'] ?? 0));
                     $row['tax_total'] = max(0, (int) ($row['tax_total'] ?? 0) - (int) ($adjustment['tax'] ?? 0));
-                    $row['cash_sales'] = max(0, (int) ($row['cash_sales'] ?? 0) - (int) ($adjustment['payment_buckets']['cash'] ?? 0));
+                    $row['cash_sales'] = max(0, (int) ($row['cash_sales'] ?? 0) - (int) ($adjustment['cash_adjustment'] ?? 0));
 
                     return $row;
                 })
@@ -451,6 +459,7 @@ class FinanceNetReadService
             'void_request_count' => 0,
             'void_request_ids' => [],
             'payment_buckets' => [],
+            'cash_adjustment' => 0,
             'channel_buckets' => [],
         ];
     }
@@ -473,22 +482,8 @@ class FinanceNetReadService
 
     private function bucketKeyForPayment(string $name, string $type): string
     {
-        $normalizedName = mb_strtolower(trim($name));
-        $normalizedType = mb_strtolower(trim($type));
-
-        return match (true) {
-            in_array($normalizedName, ['tunai', 'cash'], true) || $normalizedType === 'cash' => 'cash',
-            $normalizedName === 'qris bca' => 'qris_bca',
-            $normalizedName === 'edc bca' => 'edc_bca',
-            in_array($normalizedName, ['tf bca', 'transfer bca'], true) => 'tf_bca',
-            $normalizedName === 'qris bri' => 'qris_bri',
-            $normalizedName === 'edc bri' => 'edc_bri',
-            in_array($normalizedName, ['tf bri', 'transfer bri'], true) => 'tf_bri',
-            $normalizedName === 'gofood' => 'gofood',
-            $normalizedName === 'grabfood' => 'grabfood',
-            str_contains($normalizedName, 'debit') || str_contains($normalizedName, 'card') || str_contains($normalizedName, 'credit') => 'debit_card',
-            default => 'pm_' . substr(sha1($normalizedName . '|' . $normalizedType), 0, 12),
-        };
+        // Same exact identity as Finance Overview columns, including approved voids.
+        return \App\Services\Finance\V10\I16PaymentOverviewService::bucketKey($name, $type);
     }
 
     private function channelKeyForVoid(string $channel): string

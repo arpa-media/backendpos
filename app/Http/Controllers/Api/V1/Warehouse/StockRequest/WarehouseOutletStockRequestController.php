@@ -19,7 +19,10 @@ class WarehouseOutletStockRequestController extends Controller
 
     public function options(Request $request): JsonResponse
     {
-        return ApiResponse::ok($this->service->options($this->scopeResolver->resolve($request)));
+        // ERP V4 I12: summary_only skips heavy SKU, UOM, stock and par-stock catalog reads.
+        // No flag: preserve legacy full options response for older clients.
+        $request->validate(['summary_only' => ['nullable', 'boolean']]);
+        return ApiResponse::ok($this->service->options($this->scopeResolver->resolve($request), $request->boolean('summary_only')));
     }
 
     public function index(Request $request): JsonResponse

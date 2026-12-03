@@ -160,6 +160,16 @@ class GeneralAffairCctvRequestController extends Controller
         ]);
 
         $query = CctvRequest::query()->with(['attachments' => fn ($q) => $q->where('is_current', true)]);
+        // GA I13: when invoked by the scoped gateway, return only requests
+        // created from this exact originating PT + Chamber (never legacy cross-context requests).
+        $origin = $request->attributes->get('ga_i13_origin');
+        if ($requesterMode && is_array($origin)) {
+            $query->whereIn('id', DB::table('ga_i13_request_origins')->select('request_id')
+                ->where('kind', $origin['kind'])->where('company_code', $origin['company'])
+                ->where('chamber_code', $origin['chamber'])
+                ->where('created_by_user_id', $origin['user_id'])
+                ->whereIn('outlet_id', $origin['outlet_ids']));
+        }
         if ($requesterMode) {
             // SECURITY BOUNDARY: requester scope is always derived from Sanctum.
             // Browser-supplied user IDs are never accepted for list/detail/update.

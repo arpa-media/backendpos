@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1\Warehouse\MasterData;
 
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\Common\ApiResponse;
+use App\Services\Security\ErpFixV1I10MatrixAuthority;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -44,14 +45,9 @@ abstract class WarehouseMasterDataBaseController extends Controller
 
     protected function isAdministrator(Request $request): bool
     {
-        $scope = $request->attributes->get('warehouse_scope', []);
-        $roleCode = strtoupper(trim((string) ($scope['access_role_code'] ?? '')));
         $user = $request->user();
-        $seedAdminNisj = trim((string) config('pos.seed_admin.nisj', '10012501000'));
-
-        return $roleCode === 'ADMIN'
-            || $user?->hasAnyRole(['admin', 'administrator', 'superadmin', 'super-admin'])
-            || ($seedAdminNisj !== '' && (string) $user?->nisj === $seedAdminNisj);
+        return $user !== null
+            && app(ErpFixV1I10MatrixAuthority::class)->canAdjustWarehouseScope($user);
     }
 
     protected function normalizeBooleanQuery(Request $request, string $key): void

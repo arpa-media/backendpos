@@ -3,6 +3,7 @@
 namespace App\Services\Purchasing;
 
 use App\Models\User;
+use App\Services\Security\ErpFixV1I10MatrixAuthority;
 use App\Services\UserManagementService;
 
 class PurchasingModuleAccessService
@@ -45,16 +46,14 @@ class PurchasingModuleAccessService
      */
     private function allowed(User $user, array $snapshot, ?array $menu, string $permission, string $matrixKey): bool
     {
-        if ($permission !== '' && $user->can($permission)) {
-            return true;
+        if (! (bool) ($menu[$matrixKey] ?? false)) {
+            return false;
         }
 
-        $snapshotPermissions = collect($snapshot['permissions'] ?? [])->map(fn ($value) => trim((string) $value));
-        if ($permission !== '' && $snapshotPermissions->contains($permission)) {
-            return true;
-        }
-
-        return (bool) ($menu[$matrixKey] ?? false);
+        // Matrix chooses CRUD; stale Spatie or cached session permissions never
+        // manufacture a missing Matrix action. Unmapped permission -> fail closed.
+        return $permission === ''
+            || app(ErpFixV1I10MatrixAuthority::class)->hasMatrixPermission($user, $permission);
     }
 
     /**

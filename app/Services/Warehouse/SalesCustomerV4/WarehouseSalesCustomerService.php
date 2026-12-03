@@ -650,7 +650,7 @@ class WarehouseSalesCustomerService
         if ($gr?->status === 'completed') $status = 'completed';
         elseif ($gr?->status === 'submitted') $status = 'goods-receipt';
         elseif ($delivery) $status = 'on-delivery';
-        elseif (in_array((string) $prepare->status, ['queued', 'preparing'], true)) $status = 'approved';
+        elseif (/* V5-I12-CUSTOMER-QUEUE: count/read Ready as an open Checker */in_array((string) $prepare->status, ['queued', 'preparing', 'ready'], true)) $status = 'approved';
 
         if ($status !== (string) $row->status) {
             DB::table('wh_v3_sales_orders')->where('id', $id)->update([

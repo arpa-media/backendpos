@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1\Warehouse\Fulfillment;
 
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\Common\ApiResponse;
+use App\Services\Security\ErpFixV1I10MatrixAuthority;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -29,11 +30,7 @@ abstract class WarehouseFulfillmentBaseController extends Controller
         if (! $user) {
             return false;
         }
-        $user->loadMissing('accessAssignment.role');
-        $roleCode = strtoupper(trim((string) ($user->accessAssignment?->role?->code ?? '')));
-
-        return $roleCode === 'ADMIN'
-            || $user->hasAnyRole(['admin', 'administrator', 'superadmin', 'super-admin'])
-            || $user->can('warehouse.fulfillment.task.override');
+        return app(ErpFixV1I10MatrixAuthority::class)
+            ->hasMatrixPermission($user, 'warehouse.fulfillment.task.override');
     }
 }

@@ -108,12 +108,21 @@ final class FinanceSettlementBulkService
         $ids=array_values(array_unique(array_filter(array_map('strval',$sourceIds))));if(count($ids)<2)throw new InvalidArgumentException('Settlement Bulk membutuhkan minimal 2 source.');
         if(count($ids)>100)throw new InvalidArgumentException('Settlement Bulk maksimal 100 source.');
         $sources=DB::table('finance_settlement_sources')->whereIn('id',$ids)->get();if($sources->count()!==count($ids))throw new InvalidArgumentException('Sebagian source Settlement tidak ditemukan.');
-        $out=[];$company=null;$outlet=null;$businessDate=null;$bank=null;$mdrAcc=null;$adminAcc=null;$paymentNames=[];$defaultMdr=0;$defaultAdmin=0;$gross=0;
+        $out=[];$company=null;$outlet=null;$businessDate=null;$bank=null;$mdrAcc=null;$adminAcc=null;$paymentNames=[];$defaultMdr=0;$defaultAdmin=0;$gross=0;$freshRecons=[];
         foreach($sources as $s){
+            if (\Illuminate\Support\Facades\Schema::hasTable('finance_v11_i11_sales_recon_links')
+                && DB::table('finance_v11_i11_sales_recon_links')->where('reconciliation_id',$s->reconciliation_id)
+                    ->where('marking',$s->marking)->exists()) {
+                throw new InvalidArgumentException('Bulk Settlement legacy tidak boleh memproses sumber I11 V11.');
+            }
             if(!in_array((string)$s->status,['OPEN','PARTIAL'],true))throw new InvalidArgumentException("Source {$s->reconciliation_no} {$s->payment_method_name} {$s->marking} tidak aktif untuk settlement.");
             $sourceJournal=DB::table('finance_journal_entries')->where('id',$s->source_journal_entry_id)->value('status');
             $rec=DB::table('finance_reconciliations')->where('id',$s->reconciliation_id)->first(['status','posting_version']);
             if($sourceJournal!=='POSTED'||!$rec||$rec->status!=='POSTED'||(int)$rec->posting_version!==(int)$s->posting_version)throw new InvalidArgumentException('Sebagian source Reconciliation sudah berubah/reversed. Refresh Settlement.');
+            if(!isset($freshRecons[$s->reconciliation_id])){
+                app(FinancePosFreshnessC03::class)->assertById((string)$s->reconciliation_id,(string)$s->company_code,(string)$s->outlet_id,(string)$s->business_date);
+                $freshRecons[$s->reconciliation_id]=true;
+            }
             $map=$this->settlements->mappingForSource($s);if(!$map)throw new InvalidArgumentException("Mapping source {$s->payment_method_name} {$s->marking} belum tersedia.");
             if($settlementDate<(string)$s->expected_settlement_date)throw new InvalidArgumentException("Source {$s->reconciliation_no} belum mencapai expected settlement {$s->expected_settlement_date}.");
             $avail=$this->settlements->availableAmount((string)$s->id);if($avail<=0.005)throw new InvalidArgumentException("Source {$s->reconciliation_no} {$s->payment_method_name} {$s->marking} tidak memiliki available amount.");

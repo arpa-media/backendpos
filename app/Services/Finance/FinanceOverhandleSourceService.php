@@ -16,7 +16,9 @@ final class FinanceOverhandleSourceService
         $report = DB::table('finance_overhandle_reports')
             ->where('outlet_id', $outletId)
             ->where('business_date', '=', $businessDate)
-            ->where('shift_type', 'closing')
+            ->whereIn('shift_type', ['report_4', 'closing'])
+            // New Report 4 is authoritative, but legacy Closing remains readable.
+            ->orderByRaw("CASE WHEN shift_type = 'report_4' THEN 0 ELSE 1 END")
             ->first();
 
         if (! $report) {

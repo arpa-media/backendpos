@@ -62,6 +62,15 @@ Route::prefix('api/v1/stock-inventory')
         });
 
         Route::prefix('par-stocks')->group(function () {
+            Route::get('/template', [ParStockController::class, 'template'])
+                ->middleware('permission_or_snapshot:stock_inventory.par_stock.view');
+            Route::get('/export', [ParStockController::class, 'export'])
+                ->middleware('permission_or_snapshot:stock_inventory.par_stock.view');
+            Route::post('/import', [ParStockController::class, 'import'])
+                ->middleware([
+                    'permission_or_snapshot:stock_inventory.par_stock.create',
+                    'permission_or_snapshot:stock_inventory.par_stock.update',
+                ]);
             Route::get('/catalogs', [ParStockController::class, 'catalogs'])
                 ->middleware('permission_or_snapshot:stock_inventory.par_stock.view,stock_inventory.par_stock.create');
             Route::get('/', [ParStockController::class, 'index'])

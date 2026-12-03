@@ -28,7 +28,7 @@ class GeneralAffairCostingController extends Controller
     public function meta(Request $request): JsonResponse
     {
         return response()->json(['data' => [
-            'categories' => CostingCategory::query()->where('is_active', true)->orderBy('sort_order')->get(['id','code','name','workflow_code']),
+            'categories' => CostingCategory::query()->where('is_active', true)->orderBy('sort_order')->orderBy('name')->get(['id','code','name','workflow_code','description','sort_order']), // V18-I06-GA-COSTING-CATEGORIES
             'outlets' => Outlet::query()->orderBy('name')->get(['id','code','name']),
             'statuses' => [
                 ['value' => 'DRAFT', 'label' => 'Draft'],

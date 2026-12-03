@@ -179,7 +179,11 @@ class IngredientRecipeSpreadsheetService
         ]);
     }
 
-    public function import(UploadedFile $file, string $userId): array
+    /**
+     * Preview runs exactly the same row/target validation as import, but never writes.
+     * Commit must revalidate against the current DB because other users may change recipes.
+     */
+    public function import(UploadedFile $file, string $userId, bool $previewOnly = false): array
     {
         try {
             $selection = $this->selectImportWorksheet($this->xlsx->readWorksheets($file));
@@ -235,6 +239,7 @@ class IngredientRecipeSpreadsheetService
         $prepared = [];
         $errors = [];
         $seenBusinessKeys = [];
+        $invalidTargets = [];
         $line = $headerLine;
 
         foreach ($rows as $rawRow) {
@@ -352,6 +357,10 @@ class IngredientRecipeSpreadsheetService
             }
 
             if ($rowErrors !== []) {
+                // Never partially upsert a recipe if even one ingredient row is invalid.
+                if ($target) {
+                    $invalidTargets[$targetKey] = true;
+                }
                 foreach ($rowErrors as $rowError) {
                     $errors[] = $this->errorRow(
                         $line,
@@ -411,13 +420,26 @@ class IngredientRecipeSpreadsheetService
         $groups = collect($prepared)->groupBy('target_key');
         foreach ($groups->chunk(50) as $batch) {
             foreach ($batch as $groupRows) {
+                $groupKey = (string) $groupRows->first()['target_key'];
+                if (isset($invalidTargets[$groupKey])) {
+                    foreach ($groupRows as $row) {
+                        $errors[] = $this->errorRow(
+                            (int) $row['line'], (string) $row['product_id'],
+                            (string) $row['variant_key'], (string) $row['sku_code'],
+                            'target', 'Satu atau lebih ingredient pada recipe yang sama invalid; seluruh target dibatalkan.'
+                        );
+                    }
+                    continue;
+                }
                 $consistent = $this->consistentGroup($groupRows, $errors);
                 if ($consistent->isEmpty()) {
                     continue;
                 }
 
                 try {
-                    $processed = DB::transaction(fn (): array => $this->processTarget($consistent, $userId));
+                    $processed = $previewOnly
+                        ? $this->previewTarget($consistent)
+                        : DB::transaction(fn (): array => $this->processTarget($consistent, $userId));
                     array_push($outcomes, ...$processed['outcomes']);
                     foreach (array_keys($targetStats) as $key) {
                         $targetStats[$key] += (int) ($processed[$key] ?? 0);
@@ -438,7 +460,67 @@ class IngredientRecipeSpreadsheetService
             }
         }
 
-        return $this->result($outcomes, $errors, $header['unsupported'], $targetStats);
+        $result = $this->result($outcomes, $errors, $header['unsupported'], $targetStats);
+        $result['preview_only'] = $previewOnly;
+        if ($previewOnly) {
+            $result['note'] = 'Pratinjau baca-saja; tidak ada perubahan database. Hasil commit divalidasi ulang, termasuk konflik tanggal dan perubahan bersamaan.';
+        }
+        return $result;
+    }
+
+    /** Read-only upsert plan; no recipe creation, version cloning, or publish. */
+    private function previewTarget(Collection $rows): array
+    {
+        $first = $rows->first();
+        $versions = IngredientRecipe::query()
+            ->with(['items.sku.baseUom', 'items.inputUom', 'items.baseUom'])
+            ->where('product_id', (string) $first['product_id'])
+            ->where('variant_key', (string) $first['variant_key'])
+            ->orderByDesc('version_no')->get();
+        $draft = $versions->firstWhere('status', IngredientRecipe::STATUS_DRAFT);
+        $latest = $versions->first();
+        $base = $draft ?: $latest;
+        $baseItems = $base?->items?->keyBy(fn (IngredientRecipeItem $item): string => (string) $item->sku_id) ?? collect();
+        $states = [];
+        foreach ($rows as $row) {
+            $existingItem = $baseItems->get((string) $row['sku']->id);
+            if (! $existingItem && (! $row['sku']->is_active || ! $row['uom']->is_active)) {
+                throw ValidationException::withMessages([
+                    'ingredient' => ["SKU {$row['sku_code']} atau UOM {$row['uom_code']} nonaktif; tidak bisa ditambahkan."],
+                ]);
+            }
+            $states[(int) $row['line']] = ! $existingItem
+                ? 'created' : ($this->itemChanged($existingItem, $row) ? 'updated' : 'skipped');
+        }
+        if (! $base && $rows->count() > self::MAX_INGREDIENTS_PER_RECIPE) {
+            throw ValidationException::withMessages(['items' => ['Maksimal '.self::MAX_INGREDIENTS_PER_RECIPE.' ingredient per recipe.']]);
+        }
+        $mergedCount = $baseItems->keys()->merge($rows->map(fn (array $row): string => (string) $row['sku']->id))->unique()->count();
+        if ($mergedCount > self::MAX_INGREDIENTS_PER_RECIPE) {
+            throw ValidationException::withMessages(['items' => ['Hasil merge melebihi batas ingredient; import tidak menghapus existing.']]);
+        }
+        $recipeChanged = ! $base || $this->recipeChanged($base, $first);
+        $ingredientChanged = collect($states)->contains(fn (string $state): bool => $state !== 'skipped');
+        $willPublish = $first['target_status'] === 'PUBLISHED'
+            && (! $base || $base->status !== IngredientRecipe::STATUS_PUBLISHED || $recipeChanged || $ingredientChanged);
+        $mutation = ! $base || $recipeChanged || $ingredientChanged || $willPublish;
+        $label = ! $mutation ? 'Tidak ada perubahan.'
+            : (! $base ? 'Akan membuat draft recipe baru.'
+                : ($draft ? 'Akan mengubah draft existing.' : 'Akan clone published recipe ke draft baru.'));
+        if ($willPublish) {
+            $label .= ' Publish akan divalidasi saat commit.';
+        }
+        return [
+            'outcomes' => $rows->map(function (array $row) use ($states, $recipeChanged, $willPublish, $base, $label): array {
+                $state = $states[(int) $row['line']];
+                if ($state === 'skipped' && ($recipeChanged || $willPublish)) $state = 'updated';
+                return $this->outcomeRow($row, $state, $base, $label);
+            })->all(),
+            'targets_created' => ! $base ? 1 : 0,
+            'targets_cloned' => $mutation && $base && ! $draft ? 1 : 0,
+            'targets_updated' => $mutation && $draft ? 1 : 0,
+            'targets_published' => $willPublish ? 1 : 0,
+        ];
     }
 
     private function processTarget(Collection $rows, string $userId): array
@@ -610,25 +692,19 @@ class IngredientRecipeSpreadsheetService
     {
         $first = $rows->first();
         $signature = $this->groupSignature($first);
-        $valid = collect([$first]);
-
-        foreach ($rows->slice(1) as $row) {
-            if ($this->groupSignature($row) === $signature) {
-                $valid->push($row);
-                continue;
+        if ($rows->contains(fn (array $row): bool => $this->groupSignature($row) !== $signature)) {
+            foreach ($rows as $row) {
+                $errors[] = $this->errorRow(
+                    (int) $row['line'], (string) $row['product_id'],
+                    (string) $row['variant_key'], (string) $row['sku_code'],
+                    'recipe_metadata',
+                    'Metadata target berbeda antarbaris (recipe_id, status, tanggal, yield, catatan); seluruh target dibatalkan.'
+                );
             }
-
-            $errors[] = $this->errorRow(
-                (int) $row['line'],
-                (string) $row['product_id'],
-                (string) $row['variant_key'],
-                (string) $row['sku_code'],
-                'recipe_metadata',
-                'Field recipe_id, target_status, effective period, yield, dan recipe_notes harus sama pada seluruh baris target recipe.'
-            );
+            return collect();
         }
 
-        return $valid;
+        return $rows;
     }
 
     private function groupSignature(array $row): string

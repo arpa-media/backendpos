@@ -117,6 +117,8 @@ final class FinancePayrollPostingService
 
     public function cancelApproval(string $id, string $reason, ?string $userId): array
     {
+        // ERP V11 I13: approved HR with a V11 draft or GL cannot be cancelled directly.
+        if(\Illuminate\Support\Facades\Schema::hasTable('finance_v11_i13_payroll_accruals') && \Illuminate\Support\Facades\DB::table('finance_v11_i13_payroll_accruals')->where('payroll_posting_id',$id)->whereIn('status',['DRAFT','POSTED'])->exists())throw new InvalidArgumentException('Hapus draft V11 atau reverse jurnal lebih dahulu sebelum batalkan approval.');
         $reason=$this->reason($reason,'Alasan pembatalan approval');
         return DB::transaction(function()use($id,$reason,$userId):array{
             $r=$this->row($id,true);
@@ -135,6 +137,8 @@ final class FinancePayrollPostingService
 
     public function postAccrual(string $id, ?string $userId): array
     {
+        // ERP V11 I13: HR sources must stage draft accrual with V11.
+        if(app(\App\Services\ErpV11\I13PayrollAccrualService::class)->blocksLegacy($id))throw new InvalidArgumentException('HR Payroll/Bonus menggunakan Accrual V11 DRAFT; auto-post legacy dinonaktifkan.');
         return DB::transaction(function()use($id,$userId):array{
             $r=$this->row($id,true);
             if(in_array($r->status,['ACCRUED','PARTIALLY_PAID','PAID'],true)&&$r->accrual_journal_id)return ['id'=>$id,'journal_entry_id'=>(string)$r->accrual_journal_id,'idempotent'=>true];
@@ -165,6 +169,8 @@ final class FinancePayrollPostingService
 
     public function pay(string $id, array $data, ?string $userId): array
     {
+        // ERP V11 I13: payments must originate from confirmed Cash & Bank V11.
+        if(app(\App\Services\ErpV11\I13PayrollAccrualService::class)->blocksLegacy($id))throw new InvalidArgumentException('HR Payroll/Bonus menggunakan Cash & Bank V11 DRAFT; pembayaran legacy dinonaktifkan.');
         return DB::transaction(function()use($id,$data,$userId):array{
             $r=$this->row($id,true);if(!in_array($r->status,['ACCRUED','PARTIALLY_PAID'],true))throw new InvalidArgumentException('Pembayaran hanya dapat dilakukan setelah accrual POSTED.');
             $amount=round((float)($data['amount']??0),2);$balance=round((float)$r->balance_due,2);if($amount<=0)throw new InvalidArgumentException('Jumlah pembayaran harus lebih besar dari 0.');if($amount>$balance+0.005)throw new InvalidArgumentException('Jumlah pembayaran melebihi outstanding.');
@@ -195,6 +201,8 @@ final class FinancePayrollPostingService
 
     public function reversePayment(string $id, string $paymentId, string $reason, ?string $userId): array
     {
+        // ERP V11 I13: no mixed payroll reversal workflows.
+        if(app(\App\Services\ErpV11\I13PayrollAccrualService::class)->blocksLegacy($id))throw new InvalidArgumentException('Gunakan Unpost pada General Posting V11.');
         $reason=$this->reason($reason,'Alasan reversal payment');
         return DB::transaction(function()use($id,$paymentId,$reason,$userId):array{
             $r=$this->row($id,true);
@@ -230,6 +238,8 @@ final class FinancePayrollPostingService
 
     public function reverseAccrual(string $id, string $reason, ?string $userId): array
     {
+        // ERP V11 I13: GL reversal is owned by General Posting I10.
+        if(app(\App\Services\ErpV11\I13PayrollAccrualService::class)->blocksLegacy($id))throw new InvalidArgumentException('Gunakan Unpost pada General Posting V11.');
         $reason=$this->reason($reason,'Alasan reversal accrual');
         return DB::transaction(function()use($id,$reason,$userId):array{
             $r=$this->row($id,true);

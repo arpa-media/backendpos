@@ -16,29 +16,6 @@ use Illuminate\Http\Request;
 
 class PosController extends Controller
 {
-    private function shouldHydrateOfflinePayload(array $payload): bool
-    {
-        if (trim((string) ($payload['client_sync_id'] ?? '')) !== '') {
-            return true;
-        }
-
-        if (is_array($payload['offline_snapshot'] ?? null) && !empty($payload['offline_snapshot'])) {
-            return true;
-        }
-
-        $items = is_array($payload['items'] ?? null) ? $payload['items'] : [];
-        foreach ($items as $row) {
-            if (!is_array($row)) {
-                continue;
-            }
-
-            if (array_key_exists('unit_price_snapshot', $row) || array_key_exists('line_total_snapshot', $row)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
     public function __construct(
         private readonly PosCheckoutService $service,
         private readonly DiscountSquadService $discountSquadService,
@@ -144,9 +121,6 @@ class PosController extends Controller
         }
 
         $payload = $request->validated();
-        if ($this->shouldHydrateOfflinePayload($payload)) {
-            $payload = $this->service->rescueOfflinePayload($outletId, $payload);
-        }
 
         $sale = $this->service->checkout($request->user(), $outletId, $payload);
 
@@ -175,8 +149,8 @@ class PosController extends Controller
             return ApiResponse::error('Outlet scope is required for POS offline rescue', 'OUTLET_SCOPE_REQUIRED', 422);
         }
 
-        $rescuedPayload = $this->service->rescueOfflinePayload($outletId, $request->validated());
-        $sale = $this->service->checkout($request->user(), $outletId, $rescuedPayload);
+        $rescuedPayload = $request->validated();
+        $sale = $this->service->checkout($request->user(), $outletId, $rescuedPayload, true);
 
         return ApiResponse::ok([
             'sale' => new SaleResource($sale),
@@ -243,8 +217,8 @@ class PosController extends Controller
             return ApiResponse::error('NISJ repair squad wajib diisi.', 'DISCOUNT_SQUAD_REPAIR_NISJ_REQUIRED', 422);
         }
 
-        $rescuedPayload = $this->service->rescueOfflinePayload($outletId, $payload);
-        $sale = $this->service->checkout($request->user(), $outletId, $rescuedPayload);
+        $rescuedPayload = $payload;
+        $sale = $this->service->checkout($request->user(), $outletId, $rescuedPayload, true);
 
         return ApiResponse::ok([
             'sale' => new SaleResource($sale),

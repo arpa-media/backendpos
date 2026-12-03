@@ -18,6 +18,11 @@ class TicketWorkflowService
     public const AUDIENCES = ['CEO', 'EXECUTIVE'];
     public const DISCUSSION_KINDS = ['QUESTION', 'ANSWER', 'NOTE'];
 
+    // I15: Explicit non-sequential status picker. Historical PENGAJUAN/REPORT
+    // remain readable but are never presented as new target statuses.
+    private const DIRECT_STATUSES = ['PENINJAUAN', 'PROSES_PENGERJAAN', 'PENDING', 'SELESAI'];
+
+    // Retained solely to resolve the previous status of historical Pending rows.
     private const NORMAL_NEXT = [
         'PENINJAUAN' => ['PENGAJUAN'],
         'PENGAJUAN' => ['PROSES_PENGERJAAN'],
@@ -290,62 +295,43 @@ class TicketWorkflowService
         return $this->workflowPayload($ticket->fresh(), $actor, false);
     }
 
-    public function assertTransitionAllowed(Ticket $ticket, string $targetStatus): void
+    public function assertTransitionAllowed(Ticket $ticket, string $targetStatus, ?string $note = null): void
     {
+        $from = strtoupper(trim((string) $ticket->status));
         $targetStatus = strtoupper(trim($targetStatus));
         $allowed = array_column($this->allowedTransitions($ticket), 'code');
         if (! in_array($targetStatus, $allowed, true)) {
             throw ValidationException::withMessages([
-                'status' => ['Transisi status '.$ticket->status.' → '.$targetStatus.' tidak diizinkan.'],
+                'status' => ['Perubahan status '.$from.' → '.$targetStatus.' tidak diizinkan.'],
             ]);
         }
 
-        if ($ticket->status === 'PENGAJUAN' && $targetStatus === 'PROSES_PENGERJAAN') {
-            $this->ensureApprovalRows($ticket);
-            $requirements = TicketApprovalFlag::query()->where('ticket_id', $ticket->id)->get();
-            $failures = [];
-            foreach ($requirements as $flag) {
-                if ($flag->needs_approval && $flag->approval_status !== 'APPROVED') {
-                    $failures[] = 'Approval '.$flag->audience.' belum Approved';
-                }
-                if ($flag->needs_discussion) {
-                    $hasDiscussion = TicketDiscussion::query()
-                        ->where('ticket_id', $ticket->id)
-                        ->where('audience', $flag->audience)
-                        ->exists();
-                    if (! $hasDiscussion) $failures[] = 'Discussion '.$flag->audience.' belum dilakukan';
-                }
-            }
-            if ($failures !== []) {
-                throw ValidationException::withMessages([
-                    'workflow' => ['Belum dapat masuk Proses Pengerjaan: '.implode('; ', $failures).'.'],
-                ]);
-            }
+        // I15: reopening a finished ticket is an auditable exception, not a
+        // silent reset. Preserve the previous completion event and require a
+        // written reason before clearing completed_at in managerUpdate.
+        if ($from === 'SELESAI' && trim((string) $note) === '') {
+            throw ValidationException::withMessages([
+                'note' => ['Alasan wajib diisi ketika membuka kembali ticket Selesai.'],
+            ]);
         }
+        // CEO/Executive approval flags and discussions remain independent;
+        // they are not forced into a sequential status gate.
     }
 
     public function allowedTransitions(Ticket $ticket): array
     {
-        $status = strtoupper((string) $ticket->status);
-        if ($status === 'SELESAI') return [];
+        $status = strtoupper(trim((string) $ticket->status));
 
-        if ($status === 'PENDING') {
-            $resume = $this->resumeStatus($ticket);
-            return [[
-                'code' => $resume,
-                'label' => 'Lanjutkan ke '.$this->statusLabel($resume),
-                'kind' => 'resume',
-            ]];
-        }
-
-        $targets = self::NORMAL_NEXT[$status] ?? [];
-        if (! in_array('PENDING', $targets, true)) $targets[] = 'PENDING';
-
-        return collect($targets)->map(fn ($target) => [
-            'code' => $target,
-            'label' => $target === 'PENDING' ? 'Set Pending' : $this->statusLabel($target),
-            'kind' => $target === 'PENDING' ? 'pending' : 'next',
-        ])->values()->all();
+        // Direct selection from any existing stage, including legacy statuses.
+        // Reopening from Selesai requires a note (validated in assertTransitionAllowed).
+        return collect(self::DIRECT_STATUSES)
+            ->reject(fn ($target) => $target === $status)
+            ->map(fn ($target) => [
+                'code' => $target,
+                'label' => $this->statusLabel($target),
+                'kind' => $status === 'SELESAI' ? 'reopen' : 'direct',
+                'requires_note' => $status === 'SELESAI',
+            ])->values()->all();
     }
 
     public function resumeStatus(Ticket $ticket): string
@@ -413,19 +399,13 @@ class TicketWorkflowService
 
     private function gateState(Ticket $ticket, array $requirements): array
     {
-        $failures = [];
-        foreach ($requirements as $row) {
-            if (($row['needs_approval'] ?? false) && ! ($row['approval_complete'] ?? false)) {
-                $failures[] = 'Approval '.$row['audience'].' belum Approved';
-            }
-            if (($row['needs_discussion'] ?? false) && ! ($row['discussion_complete'] ?? false)) {
-                $failures[] = 'Discussion '.$row['audience'].' belum dilakukan';
-            }
-        }
+        // Keep the payload shape for existing clients but disable the gate.
+        // Old approval flags and decision events stay intact for audit history.
         return [
-            'ready_for_work' => $failures === [],
-            'failures' => $failures,
-            'applies_on' => 'PENGAJUAN_TO_PROSES_PENGERJAAN',
+            'ready_for_work' => true,
+            'failures' => [],
+            'applies_on' => null,
+            'enabled' => false,
         ];
     }
 

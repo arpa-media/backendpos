@@ -49,13 +49,18 @@ class IngredientRecipeController extends CogsBaseController
     {
         $validated = $request->validate([
             'file' => ['required', 'file', 'mimes:xlsx', 'max:20480'],
+            'preview_only' => ['sometimes', 'boolean'],
         ]);
-
+        $previewOnly = $request->boolean('preview_only');
         $result = $this->spreadsheets->import(
             $validated['file'],
             (string) $request->user()->id,
+            $previewOnly,
         );
 
+        if ($previewOnly) {
+            return ApiResponse::ok($result, 'Validasi XLSX selesai tanpa menyimpan data.');
+        }
         $message = $result['failed'] > 0
             ? 'Import Ingredient / Recipe selesai dengan sebagian baris gagal. Periksa detail hasil import.'
             : 'Import Ingredient / Recipe selesai. Data identik dilewati tanpa write database.';

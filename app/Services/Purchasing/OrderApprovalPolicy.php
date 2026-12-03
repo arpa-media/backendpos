@@ -3,6 +3,7 @@
 namespace App\Services\Purchasing;
 
 use App\Models\User;
+use App\Services\Security\ErpFixV1I10MatrixAuthority;
 
 class OrderApprovalPolicy
 {
@@ -19,13 +20,12 @@ class OrderApprovalPolicy
             : 'approve_finance_1';
         $permission = (string) $definition['permission'] . '.' . $permissionSuffix;
 
-        $allowed = $this->isAdministrator($user)
-            || $user->can($permission)
-            || $this->isFinanceActor($user);
+        $allowed = in_array($step, ['FINANCE_APPROVAL_1', 'FINANCE_APPROVAL_2'], true)
+            && app(ErpFixV1I10MatrixAuthority::class)->hasMatrixPermission($user, $permission);
 
         return [
             'allowed' => $allowed,
-            'reason' => $allowed ? null : 'Approval Order hanya dapat dilakukan oleh Chamber/Divisi Finance yang memiliki akses menu.',
+            'reason' => $allowed ? null : 'Permission tahap Finance belum diberikan di Access Matrix dan Spatie web.',
             'step' => $step,
             'requirement_label' => $step === 'FINANCE_APPROVAL_2' ? 'Approver Finance' : 'Reviewer Finance',
             'permission' => $permission,
@@ -35,35 +35,14 @@ class OrderApprovalPolicy
 
     public function isFinanceActor(User $user): bool
     {
-        if ($this->isAdministrator($user)) {
-            return true;
-        }
-
-        $identity = $this->identityResolver->identity($user);
-        $roleNames = method_exists($user, 'getRoleNames')
-            ? $user->getRoleNames()->implode(' ')
-            : '';
-
-        $haystack = strtoupper(implode(' ', array_filter([
-            (string) ($identity['chamber_name'] ?? ''),
-            (string) ($identity['division_name'] ?? ''),
-            (string) ($identity['position_name'] ?? ''),
-            (string) ($identity['role_title'] ?? ''),
-            (string) ($identity['access_role'] ?? ''),
-            $roleNames,
-        ])));
-
-        return str_contains($haystack, 'FINANCE')
-            || str_contains($haystack, 'KEUANGAN');
+        $authority = app(ErpFixV1I10MatrixAuthority::class);
+        // A role/label is identity context, not an independent permission.
+        return ($authority->hasRoleCode($user, 'FINANCE') || $authority->isAdministrator($user))
+            && $authority->hasMatrixPermission($user, 'purchasing.fund_request.view');
     }
 
     public function isAdministrator(User $user): bool
     {
-        $seedAdmin = trim((string) config('pos.seed_admin.nisj', '10012501000'));
-        if ($seedAdmin !== '' && (string) $user->nisj === $seedAdmin) {
-            return true;
-        }
-
-        return $user->hasAnyRole(['admin', 'administrator', 'super-admin', 'superadmin']);
+        return app(ErpFixV1I10MatrixAuthority::class)->isAdministrator($user);
     }
 }
