@@ -1,15 +1,10 @@
 {
-  "version_name": "1.5.5",
-  "version_code": 155,
+  "version_name": "1.6.5",
+  "version_code": 165,
   "mandatory": false,
-  "released_at": "2026-04-11T16:00:00+07:00",
-  "apk_file": "JayaPOS-normal-1.5.5.apk",
+  "released_at": "2026-12-02T16:00:00+07:00",
+  "apk_file": "JayaPOS-normal-1.6.5.apk",
 "notes": [
-    "Fix Unresolve Login",
-    "Fix Force Logout",
-    "Fix Unsync Transaction",
-    "Fix Drawer Scroll",
-    "Fix No Tax Discount",
-    "Fix Discount Squad"
+    "Latest Version"
   ]
 }
