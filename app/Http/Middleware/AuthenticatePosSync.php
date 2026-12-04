@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 use App\Models\User;
+use App\Support\PosAuthRecoveryA01;
 use App\Services\PosDeviceTokenService;
 use Closure;
 use Illuminate\Http\Request;
@@ -34,6 +35,7 @@ class AuthenticatePosSync
         }
 
         if (!$user) {
+            PosAuthRecoveryA01::rejected($request);
             return response()->json([
                 'success' => false,
                 'message' => 'Unauthenticated.',
@@ -53,20 +55,24 @@ class AuthenticatePosSync
     {
         $bearer = trim((string) $request->bearerToken());
         if ($bearer === '') {
+            $request->attributes->set('pos_bearer_auth_reason_a01', 'BEARER_MISSING');
             return null;
         }
 
         $token = PersonalAccessToken::findToken($bearer);
         if (!$token) {
+            $request->attributes->set('pos_bearer_auth_reason_a01', 'BEARER_NOT_FOUND');
             return null;
         }
 
         if ($token->expires_at && $token->expires_at->isPast()) {
+            $request->attributes->set('pos_bearer_auth_reason_a01', 'BEARER_EXPIRED');
             return null;
         }
 
         $tokenable = $token->tokenable;
         if (!$tokenable instanceof User || !($tokenable->is_active ?? true)) {
+            $request->attributes->set('pos_bearer_auth_reason_a01', 'BEARER_USER_INVALID');
             return null;
         }
 

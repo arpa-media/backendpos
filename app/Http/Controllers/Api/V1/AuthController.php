@@ -15,6 +15,8 @@ use App\Services\UserManagementService;
 use App\Support\Auth\UserAuthContextResolver;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\DB;
+use App\Support\PosAuthRecoveryA01;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -94,30 +96,22 @@ class AuthController extends Controller
             }
         }
 
+        if ($loginAs === 'POS') {
+            return $this->loginPosA01($request, $user, $ctx, $validated);
+        }
+
         // ERP-PERMISSION-V1-I03: Backoffice authentication must not rewrite
         // Spatie pivots, Access Matrix rows, or catalogs. Explicit, authorized
         // User Management mutations remain responsible for reconciliation.
-        // Retain the existing POS login provisioning path for APK compatibility.
-        if ($loginAs === 'POS') {
-            $this->userManagement->ensureMastersReady();
-            $sync = $this->userManagement->syncUserPermissions($user);
-            $user = $user->fresh()->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']);
-            $fullSnapshot = $this->userManagement->currentSessionSnapshot($user, $sync['access']);
-        } else {
-            $user = $user->fresh()->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']);
-            $fullSnapshot = $this->userManagement->currentSessionSnapshot($user);
-        }
-        $snapshot = $loginAs === 'POS' ? $this->userManagement->currentPosSessionSnapshot($user) : $fullSnapshot;
+        $user = $user->fresh()->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']);
+        $fullSnapshot = $this->userManagement->currentSessionSnapshot($user);
+        $snapshot = $fullSnapshot;
         $abilities = $fullSnapshot['permissions'] ?? [];
         // Never elevate an empty permission snapshot to a wildcard token.
 
         $token = $this->issueToken($request, $user, $loginAs, $validated, $abilities);
-        $deviceSync = $loginAs === 'POS'
-            ? $this->deviceTokens->issueForPosSession($user, $ctx, $request, (string) ($validated['outlet_code'] ?? ''))
-            : null;
-        $offlineSeed = $loginAs === 'POS'
-            ? $this->posProvision->buildOfflineSeedForUser($user, (string) ($validated['outlet_code'] ?? ''))
-            : null;
+        $deviceSync = null;
+        $offlineSeed = null;
 
         return ApiResponse::ok([
             'token' => $token->plainTextToken,
@@ -126,18 +120,58 @@ class AuthController extends Controller
             'auth_context' => $ctx,
             'device_sync' => $deviceSync,
             'offline_seed' => $offlineSeed,
-            'user' => $loginAs === 'POS'
-                ? $this->userManagement->buildPosUserPayload($user, $ctx)
-                : new MeResource($user),
+            'user' => new MeResource($user),
             'access' => $snapshot['access'] ?? ['portals' => [], 'menus' => []],
             'visible_backoffice_portals' => $snapshot['visible_backoffice_portals'] ?? [],
             'can_edit_user_management' => (bool) ($snapshot['can_edit_user_management'] ?? false),
             'report_access' => $snapshot['report_access'] ?? $this->reportPortalAccess->snapshot($user),
             'permissions' => $snapshot['permissions'] ?? [],
-            'portal_pt_snapshot' => $loginAs === 'POS'
-                ? null
-                : $this->ptSnapshot->forUser($user, $snapshot['access'] ?? []),
+            'portal_pt_snapshot' => $this->ptSnapshot->forUser($user, $snapshot['access'] ?? []),
         ], 'Login success');
+    }
+
+
+    /** A01: prepare the complete session payload before rotating credentials. */
+    private function loginPosA01(LoginRequest $request, User $user, array $ctx, array $validated)
+    {
+        $trace = new PosAuthRecoveryA01($request, 'login');
+        $outletCode = (string) ($validated['outlet_code'] ?? '');
+        $trace->stage('masters', fn () => $this->userManagement->ensureMastersReady());
+        $sync = $trace->stage('matrix_sync', fn () => $this->userManagement->syncUserPermissions($user));
+        $user = $trace->stage('reload_user', fn () => $user->fresh()->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']));
+        $ctx = $trace->stage('auth_context', fn () => $this->resolver->resolve($user));
+        // Recheck scope after permission reconciliation; no grant by token issuance.
+        if (!($ctx['is_active'] ?? true) || ($ctx['classification'] ?? null) !== 'squad'
+            || strtoupper((string) ($ctx['resolved_outlet_code'] ?? '')) !== strtoupper(trim($outletCode))
+            || empty($ctx['resolved_outlet_id'])
+            || ((bool) config('pos_sync.auth.require_hr_assignment', false) && !in_array($ctx['auth_source'] ?? 'none', ['hr', 'report-only'], true))) {
+            return ApiResponse::error('POS assignment changed during login.', 'POS_ASSIGNMENT_CHANGED', 403);
+        }
+        $fullSnapshot = $trace->stage('session_snapshot', fn () => $this->userManagement->currentSessionSnapshot($user, $sync['access']));
+        $snapshot = $trace->stage('pos_snapshot', fn () => $this->userManagement->currentPosSessionSnapshot($user));
+        $abilities = $fullSnapshot['permissions'] ?? [];
+        $offlineSeed = $trace->stage('offline_seed', fn () => $this->posProvision->buildOfflineSeedForUser($user, $outletCode));
+        $payload = $trace->stage('response_payload', fn () => [
+            'token_type' => 'Bearer',
+            'abilities' => $abilities,
+            'auth_context' => $ctx,
+            'offline_seed' => $offlineSeed,
+            'user' => $this->userManagement->buildPosUserPayload($user, $ctx),
+            'access' => $snapshot['access'] ?? ['portals' => [], 'menus' => []],
+            'visible_backoffice_portals' => $snapshot['visible_backoffice_portals'] ?? [],
+            'can_edit_user_management' => (bool) ($snapshot['can_edit_user_management'] ?? false),
+            'report_access' => $snapshot['report_access'] ?? $this->reportPortalAccess->snapshot($user),
+            'permissions' => $snapshot['permissions'] ?? [],
+            'portal_pt_snapshot' => null,
+        ]);
+        return $trace->stage('token_commit', fn () => DB::transaction(function () use ($request, $user, $ctx, $validated, $abilities, $outletCode, $payload) {
+            $token = $this->issueToken($request, $user, 'POS', $validated, $abilities);
+            $deviceSync = $this->deviceTokens->issueForPosSession($user, $ctx, $request, $outletCode);
+            return ApiResponse::ok(array_merge($payload, [
+                'token' => $token->plainTextToken,
+                'device_sync' => $deviceSync,
+            ]), 'Login success');
+        }));
     }
 
 
@@ -164,10 +198,11 @@ class AuthController extends Controller
             return ApiResponse::error('Outlet code does not match this user assignment.', 'OUTLET_CODE_MISMATCH', 422);
         }
 
-        return ApiResponse::ok([
+        $trace = new PosAuthRecoveryA01($request, 'device_bind');
+        return $trace->stage('token_commit', fn () => DB::transaction(fn () => ApiResponse::ok([
             'device_sync' => $this->deviceTokens->issueForPosSession($user, $ctx, $request, $outletCode),
             'auth_context' => $ctx,
-        ], 'POS device sync token bound');
+        ], 'POS device sync token bound')));
     }
 
     public function posDeviceSession(Request $request)
