@@ -1227,6 +1227,31 @@ class UserManagementService
         ];
     }
 
+    /** HF01: existing assignment + actual web grants; no catalog or pivot writes. */
+    public function authorizedPosLoginSnapshotA01Hf01(User $user): ?array
+    {
+        if (! (bool) $user->is_active) return null;
+        $matches = UserAccessAssignment::query()->with(['role.userType', 'level'])
+            ->where('user_id', $user->getKey())->limit(2)->get();
+        if ($matches->count() !== 1) return null;
+        $assignment = $matches->first();
+        if (! (bool) ($assignment->role?->is_active ?? false)
+            || ($assignment->access_level_id !== null && ! (bool) ($assignment->level?->is_active ?? false))) return null;
+        $access = $this->buildSessionAccess($user, $assignment, true);
+        $desired = $this->permissionNamesFromAccessSnapshot($access, $assignment)->all();
+        $effective = $user->getAllPermissions()->filter(fn ($permission) => (string) $permission->guard_name === 'web')
+            ->pluck('name')->all();
+        $permissions = \App\Support\PosLoginPermissionA01Hf01::authorized($desired, $effective);
+        if ($permissions === null) return null;
+        return [
+            'permissions' => $permissions,
+            'access' => $this->compactPosRuntimeAccess($access),
+            'visible_backoffice_portals' => [],
+            'can_edit_user_management' => false,
+            'report_access' => ['portals' => []],
+        ];
+    }
+
     protected function compactPosRuntimeAccess(array $access): array
     {
         $menus = collect($access['menus'] ?? [])

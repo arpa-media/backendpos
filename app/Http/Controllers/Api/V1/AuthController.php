@@ -136,21 +136,25 @@ class AuthController extends Controller
     {
         $trace = new PosAuthRecoveryA01($request, 'login');
         $outletCode = (string) ($validated['outlet_code'] ?? '');
-        $trace->stage('masters', fn () => $this->userManagement->ensureMastersReady());
-        $sync = $trace->stage('matrix_sync', fn () => $this->userManagement->syncUserPermissions($user));
+        // HF01: authentication is not a global catalog/permission repair operation.
         $user = $trace->stage('reload_user', fn () => $user->fresh()->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']));
         $ctx = $trace->stage('auth_context', fn () => $this->resolver->resolve($user));
-        // Recheck scope after permission reconciliation; no grant by token issuance.
+        // Recheck scope before reading current Matrix authority; no grant by login.
         if (!($ctx['is_active'] ?? true) || ($ctx['classification'] ?? null) !== 'squad'
             || strtoupper((string) ($ctx['resolved_outlet_code'] ?? '')) !== strtoupper(trim($outletCode))
             || empty($ctx['resolved_outlet_id'])
             || ((bool) config('pos_sync.auth.require_hr_assignment', false) && !in_array($ctx['auth_source'] ?? 'none', ['hr', 'report-only'], true))) {
             return ApiResponse::error('POS assignment changed during login.', 'POS_ASSIGNMENT_CHANGED', 403);
         }
-        $fullSnapshot = $trace->stage('session_snapshot', fn () => $this->userManagement->currentSessionSnapshot($user, $sync['access']));
-        $snapshot = $trace->stage('pos_snapshot', fn () => $this->userManagement->currentPosSessionSnapshot($user));
-        $abilities = $fullSnapshot['permissions'] ?? [];
-        $offlineSeed = $trace->stage('offline_seed', fn () => $this->posProvision->buildOfflineSeedForUser($user, $outletCode));
+        $snapshot = $trace->stage('pos_authority_readonly', fn () => $this->userManagement->authorizedPosLoginSnapshotA01Hf01($user));
+        if ($snapshot === null) {
+            return ApiResponse::error('Izin POS belum sesuai Access Matrix dan permission web. Hubungi admin untuk sinkronisasi akses melalui User Management.', 'POS_ACCESS_RECONCILIATION_REQUIRED', 403);
+        }
+        $abilities = $snapshot['permissions'];
+        $offlineSeed = $trace->stage('offline_seed', fn () => $this->posProvision->buildOfflineSeedForUser($user, $outletCode, $snapshot));
+        if ($offlineSeed === null) {
+            return ApiResponse::error('Offline seed user tidak tersedia. Periksa NISJ dan assignment outlet.', 'POS_OFFLINE_SEED_UNAVAILABLE', 422);
+        }
         $payload = $trace->stage('response_payload', fn () => [
             'token_type' => 'Bearer',
             'abilities' => $abilities,

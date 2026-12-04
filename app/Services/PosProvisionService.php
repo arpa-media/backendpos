@@ -117,7 +117,7 @@ class PosProvisionService
         ];
     }
 
-    public function buildOfflineSeedForUser(User $user, ?string $forcedOutletCode = null): ?array
+    public function buildOfflineSeedForUser(User $user, ?string $forcedOutletCode = null, ?array $authorizedSnapshot = null): ?array
     {
         $resolvedUser = $user->fresh()->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']);
         $ctx = $this->resolver->resolve($resolvedUser);
@@ -128,7 +128,7 @@ class PosProvisionService
         }
 
         $roleName = optional($resolvedUser->roles->first())->name ?: 'cashier';
-        $seed = $this->buildProvisionUserPayload($resolvedUser, $outletCode, (string) $roleName);
+        $seed = $this->buildProvisionUserPayload($resolvedUser, $outletCode, (string) $roleName, $authorizedSnapshot);
         if (! $seed) {
             return null;
         }
@@ -151,7 +151,7 @@ class PosProvisionService
 
     protected function buildProvisionUsers(string $outletId, string $outletCode): array
     {
-        $this->userManagement->ensureMasters();
+        // HF01: provisioning reads existing masters; catalog repair belongs to maintenance.
 
         $assignments = Assignment::query()
             ->with(['employee.user.roles', 'employee.user.permissions', 'employee.user.employee.assignment.outlet', 'employee.user.outlet', 'employee.user.reportOutletAssignments.outlet'])
@@ -233,7 +233,7 @@ class PosProvisionService
             ->all();
     }
 
-    protected function buildProvisionUserPayload(User $resolvedUser, string $outletCode, string $roleName = 'cashier'): ?array
+    protected function buildProvisionUserPayload(User $resolvedUser, string $outletCode, string $roleName = 'cashier', ?array $authorizedSnapshot = null): ?array
     {
         $resolvedUser = $resolvedUser->loadMissing(['roles', 'permissions', 'employee.assignment.outlet', 'outlet', 'reportOutletAssignments.outlet']);
         if (($resolvedUser->is_active ?? true) === false) {
@@ -246,7 +246,7 @@ class PosProvisionService
             return null;
         }
 
-        $sessionSnapshot = $this->userManagement->currentPosSessionSnapshot($resolvedUser);
+        $sessionSnapshot = $authorizedSnapshot ?? $this->userManagement->currentPosSessionSnapshot($resolvedUser);
         $authContext = $this->resolver->resolve($resolvedUser);
         $userPayload = $this->userManagement->buildPosUserPayload($resolvedUser, $authContext);
 
