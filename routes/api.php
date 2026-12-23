@@ -367,6 +367,9 @@ Route::put('/outlet', [OutletController::class, 'update'])
                 Route::put('/users/{userId}/profile', [UserManagementController::class, 'updateUserProfile']);
                 Route::put('/users/{userId}/provision-control', [UserManagementController::class, 'updateUserProvisionControl']);
                 Route::put('/outlets/{outletId}/delete-open-bill-pin', [UserManagementController::class, 'updateOutletDeleteBillPin']);
+            });
+            // I02: existing general editor OR dedicated Matrix edit action.
+            Route::middleware(\App\Http\Middleware\ErpFixV1I09MatrixPermission::class.':user_management.matrix.edit')->group(function () {
                 Route::put('/portal-permissions', [UserManagementController::class, 'updatePortalPermission']);
                 Route::put('/portal-permissions/bulk', [UserManagementController::class, 'bulkPortalPermissions']);
                 Route::put('/menu-permissions', [UserManagementController::class, 'updateMenuPermission']);

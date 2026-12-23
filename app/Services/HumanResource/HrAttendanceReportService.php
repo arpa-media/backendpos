@@ -2,6 +2,7 @@
 
 namespace App\Services\HumanResource;
 
+use App\Support\HumanResource\ErpFixBugV1I04SquadName;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -126,7 +127,7 @@ class HrAttendanceReportService
 
             return array_merge([
                 'employee_id' => $employeeId,
-                'full_name' => (string) ($employee->full_name ?: $employee->username ?: '-'),
+                'full_name' => (string) ($employee->full_name ?: '-'),
                 'nisj' => (string) ($employee->nisj ?? ''),
                 'position' => (string) ($assignment?->role_title ?: ($meta?->position_name ?? '-')),
                 'work_date' => $date,
@@ -156,9 +157,11 @@ class HrAttendanceReportService
         $companyCode = strtoupper(trim((string) $request->query('company_code', '')));
         $this->validateRequestedScope($scopeOutlets, $requestedOutlet, $companyCode, $to);
 
-        $schedules = DB::table('HR_shift_schedules as s')
+        $scheduleQuery = DB::table('HR_shift_schedules as s')
             ->join('employees as e', 'e.id', '=', 's.employee_id')
-            ->join('users as u', 'u.id', '=', 'e.user_id')
+            ->join('users as u', 'u.id', '=', 'e.user_id');
+        ErpFixBugV1I04SquadName::attach($scheduleQuery);
+        $schedules = $scheduleQuery
             ->leftJoin('HR_attendances as a', function ($join) {
                 $join->on('a.employee_id', '=', 's.employee_id')
                     ->on('a.business_date', '=', 's.work_date');
@@ -170,7 +173,7 @@ class HrAttendanceReportService
             ->whereNotNull('a.id')
             ->select([
                 's.*',
-                'e.full_name', 'e.nisj', 'e.id as employee_key',
+                DB::raw(ErpFixBugV1I04SquadName::name().' as full_name'), 'e.nisj', 'e.id as employee_key',
                 'a.id as attendance_id', 'a.record_status', 'a.checkin_at', 'a.checkout_at',
                 'a.checkout_business_date', 'a.calculation_eligible', 'a.approval_required', 'a.approval_status',
                 'a.checkin_inside_radius', 'a.checkout_inside_radius', 'a.checkin_mode', 'a.checkout_mode',
@@ -305,13 +308,15 @@ class HrAttendanceReportService
             $ensureGroup((string) $assignment->employee_id, (string) $assignment->outlet_id, $employee, $assignment);
         }
 
-        $schedules = DB::table('HR_shift_schedules as s')
+        $scheduleQuery = DB::table('HR_shift_schedules as s')
             ->join('employees as e', 'e.id', '=', 's.employee_id')
-            ->join('users as u', 'u.id', '=', 'e.user_id')
+            ->join('users as u', 'u.id', '=', 'e.user_id');
+        ErpFixBugV1I04SquadName::attach($scheduleQuery);
+        $schedules = $scheduleQuery
             ->whereBetween('s.work_date', [$from, $to])
             ->whereIn('s.outlet_id', $scopeOutlets)
             ->where('u.is_active', true)
-            ->select(['s.*', 'e.full_name', 'e.nisj'])
+            ->select(['s.*', DB::raw(ErpFixBugV1I04SquadName::name().' as full_name'), 'e.nisj'])
             ->get();
         $scheduleEmployeeIds = $schedules->pluck('employee_id')->map(fn ($v) => (string) $v)->unique();
 
@@ -648,10 +653,11 @@ class HrAttendanceReportService
     private function employees(array $ids): Collection
     {
         if ($ids === []) return collect();
-        return DB::table('employees as e')
-            ->leftJoin('users as u', 'u.id', '=', 'e.user_id')
-            ->whereIn('e.id', $ids)
-            ->select(['e.id', 'e.user_id', 'e.nisj', 'e.full_name', 'e.employment_status', 'u.username', 'u.is_active as user_is_active'])
+        $query = DB::table('employees as e')
+            ->leftJoin('users as u', 'u.id', '=', 'e.user_id');
+        ErpFixBugV1I04SquadName::attach($query);
+        return $query->whereIn('e.id', $ids)
+            ->select(['e.id', 'e.user_id', 'e.nisj', DB::raw(ErpFixBugV1I04SquadName::name().' as full_name'), 'e.employment_status', 'u.username', 'u.is_active as user_is_active'])
             ->get()->keyBy(fn ($r) => (string) $r->id);
     }
 

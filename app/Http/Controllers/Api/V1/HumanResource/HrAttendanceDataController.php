@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\V1\HumanResource;
 
+use App\Support\HumanResource\ErpFixBugV1I04SquadName;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\Common\ApiResponse;
 use App\Services\HumanResource\HrAttendanceBackofficeScopeService;
@@ -185,7 +186,7 @@ class HrAttendanceDataController extends Controller
         }
         if (! empty($data['name'])) {
             $search = '%'.trim($data['name']).'%';
-            $query->where(fn ($q) => $q->where('e.full_name', 'like', $search)->orWhere('u.name', 'like', $search));
+            $query->whereRaw(ErpFixBugV1I04SquadName::name(true).' LIKE ?', [$search]);
         }
         if (! empty($data['record_status'])) $query->where('a.record_status', $data['record_status']);
         if (! empty($data['location_status'])) {
@@ -202,7 +203,7 @@ class HrAttendanceDataController extends Controller
     private function sortMap(): array
     {
         return [
-            'name' => DB::raw("COALESCE(e.full_name, u.name, '')"),
+            'name' => 'employee_name',
             'nisj' => DB::raw("COALESCE(e.nisj, u.nisj, '')"),
             'business_date' => 'a.business_date',
             'outlet' => DB::raw("COALESCE(scope_o.name, checkin_o.name, '')"),
@@ -224,11 +225,13 @@ class HrAttendanceDataController extends Controller
             ->leftJoin('outlets as checkin_o', 'checkin_o.id', '=', 'a.checkin_outlet_id')
             ->select([
                 'a.*',
-                'e.full_name as employee_name', 'e.nisj as employee_nisj',
-                'u.name as user_name', 'u.nisj as user_nisj',
+                DB::raw(ErpFixBugV1I04SquadName::name(true).' as employee_name'), 'e.nisj as employee_nisj',
+                'u.nisj as user_nisj',
                 DB::raw('COALESCE(a.assignment_outlet_id, a.checkin_outlet_id) as scope_outlet_id'),
                 'scope_o.code as scope_outlet_code', 'scope_o.name as scope_outlet_name', 'scope_o.type as scope_outlet_type',
             ]);
+
+        ErpFixBugV1I04SquadName::attach($query, true);
 
         if (! Schema::hasTable('HR_shift_schedules')) {
             return $query;

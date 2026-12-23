@@ -715,17 +715,21 @@ class UserManagementController extends Controller
             'notes' => ['nullable', 'string', 'max:1000'],
         ]);
 
-        $control = PosProvisionControl::query()->updateOrCreate(
-            [
-                'user_id' => (string) $subject->id,
-                'outlet_id' => (string) $resolvedOutlet->id,
-            ],
-            [
-                'allow_provision' => (bool) $data['allow_provision'],
-                'notes' => isset($data['notes']) && trim((string) $data['notes']) !== '' ? trim((string) $data['notes']) : null,
-                'updated_by_user_id' => (string) $request->user()->id,
-            ]
-        );
+        // I03: same lock as login / device bind, so a Blocked commit cannot be overtaken by credential issuance.
+        $control = DB::transaction(function () use ($subject, $resolvedOutlet, $data, $request) {
+            User::query()->whereKey($subject->id)->lockForUpdate()->firstOrFail();
+            return PosProvisionControl::query()->updateOrCreate(
+                [
+                    'user_id' => (string) $subject->id,
+                    'outlet_id' => (string) $resolvedOutlet->id,
+                ],
+                [
+                    'allow_provision' => (bool) $data['allow_provision'],
+                    'notes' => isset($data['notes']) && trim((string) $data['notes']) !== '' ? trim((string) $data['notes']) : null,
+                    'updated_by_user_id' => (string) $request->user()->id,
+                ]
+            );
+        });
 
         return ApiResponse::ok([
             'provision_control' => $this->serializeProvisionControl($control->fresh(), $resolvedOutlet),
@@ -741,7 +745,7 @@ class UserManagementController extends Controller
         if ($effectiveOutletId) {
             $match = $rows->first(fn (PosProvisionControl $row) => (string) $row->outlet_id === $effectiveOutletId);
         }
-        $match = $match ?: $rows->first();
+        // Provision is outlet-scoped; never borrow a control from a former outlet.
 
         if (! $match) {
             return [

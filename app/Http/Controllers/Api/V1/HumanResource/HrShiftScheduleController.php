@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\V1\HumanResource;
 
+use App\Support\HumanResource\ErpFixBugV1I04SquadName;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\Common\ApiResponse;
 use App\Services\UserManagementService;
@@ -103,6 +104,7 @@ class HrShiftScheduleController extends Controller
             ->join('employees as e', 'e.id', '=', 'a.employee_id')
             ->where('a.outlet_id', $outletId);
         $this->applyActiveSquadScope($assignmentQuery);
+        ErpFixBugV1I04SquadName::attach($assignmentQuery);
 
         $assignmentRows = $assignmentQuery
             ->where(function ($q) use ($monthEnd) {
@@ -113,18 +115,18 @@ class HrShiftScheduleController extends Controller
             })
             ->when($search !== '', function ($q) use ($search) {
                 $q->where(function ($qq) use ($search) {
-                    $qq->where('e.full_name', 'like', "%{$search}%")
+                    $qq->whereRaw(ErpFixBugV1I04SquadName::name().' LIKE ?', ["%{$search}%"])
                         ->orWhere('e.nickname', 'like', "%{$search}%")
                         ->orWhere('e.nisj', 'like', "%{$search}%")
                         ->orWhere('a.role_title', 'like', "%{$search}%");
                 });
             })
-            ->orderBy('e.full_name')
+            ->orderByRaw(ErpFixBugV1I04SquadName::name())
             ->orderByDesc('a.is_primary')
             ->orderByDesc('a.start_date')
             ->get([
                 'a.id as assignment_id', 'a.employee_id', 'a.role_title', 'a.start_date', 'a.end_date', 'a.is_primary', 'a.status as assignment_status',
-                'e.full_name', 'e.nickname', 'e.nisj', 'e.user_id',
+                DB::raw(ErpFixBugV1I04SquadName::name().' as full_name'), 'e.nickname', 'e.nisj', 'e.user_id',
             ]);
 
         $assignmentGroups = $assignmentRows->groupBy(fn ($row) => (string) $row->employee_id);

@@ -152,6 +152,9 @@ class HrSquadController extends Controller
         }
 
         $result = DB::transaction(function () use ($request, $createUser, $existingUser, $archived) {
+            if ($createUser && ! $existingUser) {
+                \App\Services\Security\ErpFixBugV1I01Hf02MatrixWriter::lockMatrixWrites();
+            }
             $payload = $this->payload($request, null, false);
             if ($request->hasFile('photo')) {
                 $payload['photo_path'] = $request->file('photo')->store('hr/squads', 'public');
@@ -411,6 +414,7 @@ class HrSquadController extends Controller
         $provisioning = null;
         try {
             DB::transaction(function () use ($request, $item, $payload, &$assignmentResult, &$identityResult, &$provisioning) {
+                \App\Services\Security\ErpFixBugV1I01Hf02MatrixWriter::lockMatrixWrites();
             // Serialize concurrent Edit/Generate operations for the same Squad.
             $locked = DB::table(self::TABLE)->where('id', $item->id)->whereNull('deleted_at')->lockForUpdate()->first();
             if (! $locked) {
@@ -642,6 +646,7 @@ class HrSquadController extends Controller
         }
 
         $result = DB::transaction(function () use ($request, $squad) {
+            \App\Services\Security\ErpFixBugV1I01Hf02MatrixWriter::lockMatrixWrites();
             $fresh = DB::table(self::TABLE)->where('id', $squad->id)->whereNull('deleted_at')->lockForUpdate()->first();
             if (! $fresh) {
                 throw \Illuminate\Validation\ValidationException::withMessages(['squad' => ['Data Squad tidak ditemukan.']]);
@@ -964,6 +969,9 @@ class HrSquadController extends Controller
                 }
 
                 $rowResult = DB::transaction(function () use ($request, $mapped, $existing) {
+                    if (! $existing) {
+                        \App\Services\Security\ErpFixBugV1I01Hf02MatrixWriter::lockMatrixWrites();
+                    }
                     $now = Carbon::now();
                     if ($existing) {
                         foreach (['id', 'user_id', 'username', 'password', 'access_role', 'access_level', 'created_at', 'updated_at', 'deleted_at'] as $readOnlyField) {

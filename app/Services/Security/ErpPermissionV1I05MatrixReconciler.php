@@ -218,7 +218,7 @@ final class ErpPermissionV1I05MatrixReconciler
                     ->exists();
                 if ($unexpectedInherited) {
                     throw new RuntimeException('I08 Matrix/Spatie inherited WEB permission conflict; '
-                        .'transaction rolled back. Review legacy role grants without auto-removal.');
+                        .'transaction rolled back. Run php artisan erp:fix-bug:i01-matrix-parity for role inventory; review selected role dry-run before explicit normalization.');
                 }
             }
             // No document/status/task writes. Authorization of approval actions
@@ -228,7 +228,7 @@ final class ErpPermissionV1I05MatrixReconciler
     }
 
     /** All menu permission names, including inactive menus, so OFF is revocable. */
-    private function ownedNames(): array
+    public function ownedNames(): array
     {
         $names = ['auth.me', 'owner_overview.sale_detail.view'];
         foreach (DB::table('access_menus')->get([
@@ -247,7 +247,7 @@ final class ErpPermissionV1I05MatrixReconciler
     }
 
     /** Strict per-chamber approval View/Process invariant: no cross-level grants. */
-    private function assertApprovalContract(string $role, string $level, array $desired): void
+    public function assertApprovalContract(string $role, string $level, array $desired): void
     {
         $canonical = [];
         foreach (FundRequestV2V7I02MatrixCatalog::chamberEntitlements() as $chamber => $item) {

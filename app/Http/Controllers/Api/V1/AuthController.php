@@ -17,6 +17,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\DB;
 use App\Support\PosAuthRecoveryA01;
+use App\Support\ErpFixBugV1I03ProvisionGate as ProvisionGate;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -146,6 +147,11 @@ class AuthController extends Controller
             || ((bool) config('pos_sync.auth.require_hr_assignment', false) && !in_array($ctx['auth_source'] ?? 'none', ['hr', 'report-only'], true))) {
             return ApiResponse::error('POS assignment changed during login.', 'POS_ASSIGNMENT_CHANGED', 403);
         }
+        // I03: reject explicit Blocked before Matrix snapshot, seed or token issuance.
+        $denial = ProvisionGate::denialFor((string) $user->id, (string) $ctx['resolved_outlet_id']);
+        if ($denial !== null) {
+            return ApiResponse::error(ProvisionGate::message($denial), $denial, 403);
+        }
         $snapshot = $trace->stage('pos_authority_readonly', fn () => $this->userManagement->authorizedPosLoginSnapshotA01Hf01($user));
         if ($snapshot === null) {
             return ApiResponse::error('Izin POS belum sesuai Access Matrix dan permission web. Hubungi admin untuk sinkronisasi akses melalui User Management.', 'POS_ACCESS_RECONCILIATION_REQUIRED', 403);
@@ -153,6 +159,8 @@ class AuthController extends Controller
         $abilities = $snapshot['permissions'];
         $offlineSeed = $trace->stage('offline_seed', fn () => $this->posProvision->buildOfflineSeedForUser($user, $outletCode, $snapshot));
         if ($offlineSeed === null) {
+            $denial = ProvisionGate::denialFor((string) $user->id, (string) $ctx['resolved_outlet_id']);
+            if ($denial !== null) return ApiResponse::error(ProvisionGate::message($denial), $denial, 403);
             return ApiResponse::error('Offline seed user tidak tersedia. Periksa NISJ dan assignment outlet.', 'POS_OFFLINE_SEED_UNAVAILABLE', 422);
         }
         $payload = $trace->stage('response_payload', fn () => [
@@ -169,6 +177,10 @@ class AuthController extends Controller
             'portal_pt_snapshot' => null,
         ]);
         return $trace->stage('token_commit', fn () => DB::transaction(function () use ($request, $user, $ctx, $validated, $abilities, $outletCode, $payload) {
+            // Serialize with User Management's provision control update, including absent rows.
+            User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $denial = ProvisionGate::denialFor((string) $user->id, (string) $ctx['resolved_outlet_id'], true);
+            if ($denial !== null) return ApiResponse::error(ProvisionGate::message($denial), $denial, 403);
             $token = $this->issueToken($request, $user, 'POS', $validated, $abilities);
             $deviceSync = $this->deviceTokens->issueForPosSession($user, $ctx, $request, $outletCode);
             return ApiResponse::ok(array_merge($payload, [
@@ -203,10 +215,15 @@ class AuthController extends Controller
         }
 
         $trace = new PosAuthRecoveryA01($request, 'device_bind');
-        return $trace->stage('token_commit', fn () => DB::transaction(fn () => ApiResponse::ok([
-            'device_sync' => $this->deviceTokens->issueForPosSession($user, $ctx, $request, $outletCode),
-            'auth_context' => $ctx,
-        ], 'POS device sync token bound')));
+        return $trace->stage('token_commit', fn () => DB::transaction(function () use ($user, $ctx, $request, $outletCode) {
+            User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $denial = ProvisionGate::denialFor((string) $user->id, (string) ($ctx['resolved_outlet_id'] ?? ''), true);
+            if ($denial !== null) return ApiResponse::error(ProvisionGate::message($denial), $denial, 403);
+            return ApiResponse::ok([
+                'device_sync' => $this->deviceTokens->issueForPosSession($user, $ctx, $request, $outletCode),
+                'auth_context' => $ctx,
+            ], 'POS device sync token bound');
+        }));
     }
 
     public function posDeviceSession(Request $request)
@@ -255,6 +272,10 @@ class AuthController extends Controller
     {
         try {
             $payload = $this->posProvision->buildForUser($request->user());
+            $reason = $payload['reason'] ?? null;
+            if (in_array($reason, [ProvisionGate::BLOCKED, ProvisionGate::UNAVAILABLE], true)) {
+                return ApiResponse::error(ProvisionGate::message($reason), $reason, 403);
+            }
 
             return ApiResponse::ok($payload, 'OK');
         } catch (\Throwable $exception) {

@@ -2,6 +2,7 @@
 
 namespace App\Services\HumanResource;
 
+use App\Support\HumanResource\ErpFixBugV1I04SquadName;
 use App\Models\Employee;
 use App\Models\HumanResource\HrAttendance;
 use App\Models\HumanResource\HrOvertimeI06;
@@ -212,10 +213,9 @@ class HrOvertimeI06Service
         ];
     }
 
-    public function index(Request $request): array
+    private function filteredBackofficeQuery(Request $request): \Illuminate\Database\Query\Builder
     {
         $allowed = $this->scope->allowedOutletIds($request);
-        if ($allowed === []) return $this->emptyPage($request);
 
         $query = DB::table('HR_overtimes as o')
             ->join('employees as e', 'e.id', '=', 'o.employee_id')
@@ -223,10 +223,11 @@ class HrOvertimeI06Service
             ->leftJoin('HR_attendances as a', 'a.id', '=', 'o.attendance_id')
             ->whereIn('o.outlet_id', $allowed)
             ->select([
-                'o.*', 'e.full_name', 'e.nisj', 'x.name as outlet_name',
+                'o.*', DB::raw(ErpFixBugV1I04SquadName::name().' as full_name'), 'e.nisj', 'x.name as outlet_name',
                 'a.checkout_at as attendance_checkout_at', 'a.checkout_timezone as attendance_checkout_timezone',
             ]);
 
+        ErpFixBugV1I04SquadName::attach($query);
         $from = trim((string) $request->query('from', ''));
         $to = trim((string) $request->query('to', ''));
         if ($from !== '') $query->whereDate('o.business_date', '>=', $from);
@@ -234,7 +235,7 @@ class HrOvertimeI06Service
 
         $outletId = trim((string) $request->query('outlet_id', ''));
         if ($outletId !== '') {
-            if (! in_array($outletId, $allowed, true)) return $this->emptyPage($request);
+            if (! in_array($outletId, $allowed, true)) $query->whereRaw('1 = 0');
             $query->where('o.outlet_id', $outletId);
         }
         $status = strtolower(trim((string) $request->query('status', '')));
@@ -242,17 +243,22 @@ class HrOvertimeI06Service
         $source = strtolower(trim((string) $request->query('source', '')));
         if (in_array($source, ['self-service', 'manual_hr'], true)) $query->where('o.source', $source);
         $name = mb_strtolower(trim((string) $request->query('name', '')));
-        if ($name !== '') $query->whereRaw('LOWER(e.full_name) LIKE ?', ['%'.$name.'%']);
+        if ($name !== '') $query->whereRaw('LOWER('.ErpFixBugV1I04SquadName::name().') LIKE ?', ['%'.$name.'%']);
         $nisj = mb_strtolower(trim((string) $request->query('nisj', '')));
         if ($nisj !== '') $query->whereRaw('LOWER(COALESCE(e.nisj,\'\')) LIKE ?', ['%'.$nisj.'%']);
 
         $sortBy = (string) $request->query('sort_by', 'business_date');
         $sortDir = strtolower((string) $request->query('sort_dir', 'desc')) === 'asc' ? 'asc' : 'desc';
         $sortMap = [
-            'business_date' => 'o.business_date', 'full_name' => 'e.full_name', 'nisj' => 'e.nisj',
+            'business_date' => 'o.business_date', 'full_name' => 'full_name', 'nisj' => 'e.nisj',
             'outlet_name' => 'x.name', 'overtime_minutes' => 'o.overtime_minutes', 'status' => 'o.status', 'source' => 'o.source',
         ];
-        $query->orderBy($sortMap[$sortBy] ?? 'o.business_date', $sortDir)->orderBy('e.full_name');
+        return $query->orderBy($sortMap[$sortBy] ?? 'o.business_date', $sortDir)->orderBy('full_name')->orderBy('o.id');
+    }
+
+    public function index(Request $request): array
+    {
+        $query = $this->filteredBackofficeQuery($request);
 
         $perPage = (int) $request->query('per_page', 25);
         if (! in_array($perPage, self::PER_PAGE, true)) $perPage = 25;
@@ -266,6 +272,23 @@ class HrOvertimeI06Service
                 'last_page' => $paginator->lastPage(), 'from' => $paginator->firstItem(), 'to' => $paginator->lastItem(),
             ],
         ];
+    }
+
+    /** Export the complete filtered result, not the current page. Same scope and presentation as index. */
+    public function exportRows(Request $request): array
+    {
+        $query = $this->filteredBackofficeQuery($request);
+        $limit = 10000;
+        if ((clone $query)->count() > $limit) {
+            throw ValidationException::withMessages(['export' => ['Maksimum 10.000 baris. Persempit filter Data Lembur.']]);
+        }
+        $rows = [['Tanggal', 'Nama Squad', 'NISJ', 'Penugasan', 'Status', 'Sumber', 'Durasi (menit)', 'Durasi (jam)', 'Pulang', 'Mulai', 'Selesai', 'Rate/Jam', 'Nilai Snapshot', 'Catatan']];
+        foreach ($query->limit($limit + 1)->cursor() as $raw) {
+            if (count($rows) > $limit) throw ValidationException::withMessages(['export' => ['Maksimum 10.000 baris. Persempit filter Data Lembur.']]);
+            $r = $this->presentObject($raw);
+            $rows[] = [$r['business_date'], $r['full_name'], $r['nisj'], $r['outlet_name'], $r['status_label'], $r['source_label'], $r['overtime_minutes'], $r['overtime_hours'], $r['attendance_checkout_at'], $r['start_at'], $r['end_at'], $r['overtime_rate_snapshot'], $r['amount_snapshot'], $r['manual_reason'] ?: $r['note']];
+        }
+        return $rows;
     }
 
     public function manualUpsert(Request $request, array $data): array

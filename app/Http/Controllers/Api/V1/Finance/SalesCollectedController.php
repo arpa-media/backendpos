@@ -228,7 +228,7 @@ class SalesCollectedController extends Controller
     {
         $v = $request->validated();
 
-        return $this->okCached($request, 'finance-sales-collected.index.v8i02', $v, function () use ($v) {
+        return $this->okCached($request, 'finance-sales-collected.index.v8i02.i05-rounding', $v, function () use ($v) {
             $perPage = max(1, min(200, (int) ($v['per_page'] ?? 15)));
             $page = max(1, (int) ($v['page'] ?? 1));
             $sort = (string) ($v['sort'] ?? 'date');
@@ -326,6 +326,8 @@ class SalesCollectedController extends Controller
                     'tax' => (int) ($row->tax_total ?? 0),
                     'total_collected' => (int) ($row->grand_total ?? 0),
                     'rounding_total' => (int) ($row->rounding_total ?? 0),
+                    'rounding_plus' => max(0, (int) ($row->rounding_total ?? 0)),
+                    'rounding_minus' => min(0, (int) ($row->rounding_total ?? 0)),
                     'grand_total' => (int) ($row->grand_total ?? 0),
                     'paid_total' => (int) ($row->paid_total ?? $row->grand_total ?? 0),
                     'collected_by' => (string) ($row->cashier_name ?? '-'),
@@ -341,6 +343,9 @@ class SalesCollectedController extends Controller
                 'discount' => (int) ($summary->total_discount ?? 0),
                 'net_sales' => (int) ($summary->total_net_sales ?? 0),
                 'tax' => (int) ($summary->total_tax ?? 0),
+                'rounding_plus' => (int) $summary->rounding_plus,
+                'rounding_minus' => (int) $summary->rounding_minus,
+                'rounding_net' => (int) $summary->rounding_plus + (int) $summary->rounding_minus,
                 'total_collected' => (int) ($summary->total_collected ?? 0),
             ];
 
@@ -514,6 +519,9 @@ class SalesCollectedController extends Controller
                 ->selectRaw('COALESCE(SUM(rdss.discount_total), 0) as total_discount')
                 ->selectRaw('COALESCE(SUM(GREATEST(rdss.subtotal_sales - rdss.discount_total, 0)), 0) as total_net_sales')
                 ->selectRaw('COALESCE(SUM(rdss.tax_total), 0) as total_tax')
+                // Existing daily/monthly facts store downward rounding as a positive magnitude.
+                ->selectRaw('COALESCE(SUM(rdss.rounding_up_total), 0) as rounding_plus')
+                ->selectRaw('-COALESCE(SUM(rdss.rounding_down_total), 0) as rounding_minus')
                 ->selectRaw('COALESCE(SUM(rdss.grand_sales), 0) as total_collected')
                 ->first();
 
@@ -528,8 +536,10 @@ class SalesCollectedController extends Controller
             ->selectRaw('COALESCE(SUM(COALESCE(s.discount_total, 0)), 0) as total_discount')
             ->selectRaw('COALESCE(SUM(GREATEST(COALESCE(s.subtotal, 0) - COALESCE(s.discount_total, 0), 0)), 0) as total_net_sales')
             ->selectRaw('COALESCE(SUM(COALESCE(s.tax_total, 0)), 0) as total_tax')
+            ->selectRaw('COALESCE(SUM(CASE WHEN s.rounding_total > 0 THEN s.rounding_total ELSE 0 END), 0) as rounding_plus')
+            ->selectRaw('COALESCE(SUM(CASE WHEN s.rounding_total < 0 THEN s.rounding_total ELSE 0 END), 0) as rounding_minus')
             ->selectRaw('COALESCE(SUM(COALESCE(s.grand_total, 0)), 0) as total_collected')
-            ->first() ?? (object) [];
+            ->first() ?? (object) ['rounding_plus' => 0, 'rounding_minus' => 0];
     }
 
     private function applySaleNumberFilter(Builder $query, string $rawSearch): void

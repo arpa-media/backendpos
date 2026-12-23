@@ -2,6 +2,7 @@
 
 namespace App\Services\HumanResource;
 
+use App\Support\HumanResource\ErpFixBugV1I04SquadName;
 use App\Services\Support\SimpleXlsxService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\UploadedFile;
@@ -338,11 +339,12 @@ class HrScheduleSpreadsheetService
             ->where(function ($q) use ($end): void { $q->whereNull('a.start_date')->orWhereDate('a.start_date', '<=', $end); })
             ->where(function ($q) use ($start): void { $q->whereNull('a.end_date')->orWhereDate('a.end_date', '>=', $start); });
         $this->applyActiveSquadScope($query);
+        ErpFixBugV1I04SquadName::attach($query);
 
-        return $query->orderBy('e.full_name')->orderByDesc('a.is_primary')->orderByDesc('a.start_date')
+        return $query->orderByRaw(ErpFixBugV1I04SquadName::name())->orderByDesc('a.is_primary')->orderByDesc('a.start_date')
             ->get([
                 'a.id as assignment_id', 'a.employee_id', 'a.role_title', 'a.start_date', 'a.end_date', 'a.is_primary',
-                'e.full_name', 'e.nickname', 'e.nisj', 'e.user_id',
+                DB::raw(ErpFixBugV1I04SquadName::name().' as full_name'), 'e.nickname', 'e.nisj', 'e.user_id',
             ])
             ->groupBy(fn ($row) => (string) $row->employee_id);
     }

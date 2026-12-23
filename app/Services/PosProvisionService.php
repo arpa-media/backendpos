@@ -11,6 +11,7 @@ use App\Models\Product;
 use App\Models\User;
 use App\Support\Auth\UserAuthContextResolver;
 use App\Support\SalesChannels;
+use App\Support\ErpFixBugV1I03ProvisionGate as ProvisionGate;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -44,6 +45,11 @@ class PosProvisionService
                 'snapshot' => null,
                 'snapshots' => [],
             ];
+        }
+
+        $denial = ProvisionGate::denialFor((string) $user->id, $outletId);
+        if ($denial !== null) {
+            return ['ready' => false, 'reason' => $denial, 'users' => [], 'snapshot' => null, 'snapshots' => [], 'manifest' => null, 'manifests' => []];
         }
 
         $outlet = Outlet::query()->find($outletId);
@@ -123,7 +129,8 @@ class PosProvisionService
         $ctx = $this->resolver->resolve($resolvedUser);
         $outletCode = strtoupper(trim((string) ($forcedOutletCode ?: ($ctx['resolved_outlet_code'] ?? $resolvedUser->outlet?->code ?? ''))));
 
-        if ($outletCode === '') {
+        if ($outletCode === '' || $outletCode !== strtoupper(trim((string) ($ctx['resolved_outlet_code'] ?? '')))
+            || ProvisionGate::denialFor((string) $resolvedUser->id, (string) ($ctx['resolved_outlet_id'] ?? '')) !== null) {
             return null;
         }
 
@@ -176,13 +183,12 @@ class PosProvisionService
                 ->get();
         }
 
-        $provisionControlMap = DB::getSchemaBuilder()->hasTable('pos_provision_controls')
-            ? PosProvisionControl::query()
-                ->where('outlet_id', $outletId)
-                ->get(['user_id', 'allow_provision'])
-                ->mapWithKeys(fn (PosProvisionControl $control) => [(string) $control->user_id => (bool) $control->allow_provision])
-                ->all()
-            : [];
+        // The caller's gate already verified the table. Never treat absent storage as an empty allow list.
+        $provisionControlMap = PosProvisionControl::query()->useWritePdo()
+            ->where('outlet_id', $outletId)
+            ->get(['user_id', 'allow_provision'])
+            ->mapWithKeys(fn (PosProvisionControl $control) => [(string) $control->user_id => (bool) $control->allow_provision])
+            ->all();
 
         return $assignments
             ->map(function (Assignment $assignment) use ($outletCode, $provisionControlMap) {
@@ -197,7 +203,7 @@ class PosProvisionService
                         return null;
                     }
 
-                    if (array_key_exists((string) $user->id, $provisionControlMap) && $provisionControlMap[(string) $user->id] === false) {
+                    if (! ProvisionGate::allowed($provisionControlMap[(string) $user->id] ?? null)) {
                         return null;
                     }
 
@@ -248,6 +254,8 @@ class PosProvisionService
 
         $sessionSnapshot = $authorizedSnapshot ?? $this->userManagement->currentPosSessionSnapshot($resolvedUser);
         $authContext = $this->resolver->resolve($resolvedUser);
+        // Do not issue another outlet's seed from an old assignment.
+        if (strtoupper(trim((string) ($authContext['resolved_outlet_code'] ?? ''))) !== $outletCode) return null;
         $userPayload = $this->userManagement->buildPosUserPayload($resolvedUser, $authContext);
 
         return [

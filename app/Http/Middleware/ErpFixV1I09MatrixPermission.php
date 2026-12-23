@@ -26,7 +26,7 @@ final class ErpFixV1I09MatrixPermission
             throw UnauthorizedException::notLoggedIn();
         }
         if (! (bool) $user->is_active || ! in_array($permission, [
-            'user_management.view', 'user_management.edit',
+            'user_management.view', 'user_management.edit', \App\Support\ErpFixBugV1I02MatrixAccess::PERMISSION,
         ], true)) {
             throw UnauthorizedException::forPermissions([$permission]);
         }
@@ -47,6 +47,7 @@ final class ErpFixV1I09MatrixPermission
         }
 
         $access = app(UserManagementService::class)->buildSessionAccess($user, $assignment, true);
+        $delegated = $permission === \App\Support\ErpFixBugV1I02MatrixAccess::PERMISSION;
         foreach (($access['menus'] ?? []) as $menu) {
             if (! is_array($menu) || ! ($menu['can_view'] ?? false)
                 || (string) ($menu['permission_view'] ?? '') !== 'user_management.view') {
@@ -61,6 +62,47 @@ final class ErpFixV1I09MatrixPermission
             }
         }
 
+        if ($delegated && \App\Support\ErpFixBugV1I02MatrixAccess::canEdit($access['menus'] ?? [])) {
+            $this->assertDelegatedTarget($request, (string) $assignment->access_role_id, $permission);
+            return $next($request);
+        }
         throw UnauthorizedException::forPermissions([$permission]);
     }
+
+    private function assertDelegatedTarget(Request $request, string $actorRole, string $permission): void
+    {
+        // General UM editors keep their existing authority. Delegated editors
+        // cannot edit their own role, ADMIN/HR, or a role with management grants.
+        $id = $request->input('access_role_id');
+        if (! is_string($id) || $id === '') throw UnauthorizedException::forPermissions([$permission]);
+        $role = \App\Models\AccessRole::query()->find($id);
+        $protected = \App\Models\AccessMenu::query()->get()->filter(fn ($menu) =>
+            \App\Support\ErpFixBugV1I02MatrixAccess::protectedMenu($menu->toArray()));
+        $managementIds = $protected->pluck('id')->all();
+        $hasGrant = \App\Models\AccessRoleMenuPermission::query()->where('access_role_id', $id)
+            ->whereIn('menu_id', $managementIds)->where(function ($q) {
+                $q->where('can_create', true)->orWhere('can_edit', true)->orWhere('can_delete', true);
+            })->exists();
+        if (! $role || (string) $role->id !== $id || ! $role->is_active || \App\Support\ErpFixBugV1I02MatrixAccess::protectedRole((string) $role->code, $id, $actorRole, $hasGrant)) {
+            throw UnauthorizedException::forPermissions([$permission]);
+        }
+        // A single or bulk menu request must not alter management authority.
+        // Portal changes cannot activate dormant management grants because
+        // all roles having any such action grant (even at another level) are protected.
+        if ($request->is('*/menu-permissions', '*/menu-permissions/bulk')) {
+            $rows = $request->is('*/bulk') ? $request->input('rows') : [$request->all()];
+            if (! is_array($rows) || ! count($rows)) throw UnauthorizedException::forPermissions([$permission]);
+            $ids = [];
+            foreach ($rows as $row) {
+                if (! is_array($row) || ! is_string($row['menu_id'] ?? null)) throw UnauthorizedException::forPermissions([$permission]);
+                $ids[] = $row['menu_id'];
+            }
+            // Require exact canonical IDs, not case/accent-insensitive SQL aliases.
+            $canonical = \App\Models\AccessMenu::query()->whereIn('id', $ids)->pluck('id')->map('strval')->all();
+            if (array_diff($ids, $canonical) || array_intersect($ids, $managementIds)) throw UnauthorizedException::forPermissions([$permission]);
+        } elseif (! $request->is('*/portal-permissions', '*/portal-permissions/bulk')) {
+            throw UnauthorizedException::forPermissions([$permission]);
+        }
+    }
 }
+
