@@ -8,24 +8,18 @@ use App\Models\Category;
 use App\Models\Outlet;
 use App\Models\PosModifier;
 use App\Models\Product;
-use App\Support\OutletScope;
+use App\Services\PosModifierOutletScope;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class ModifierController extends Controller
 {
     private function resolveOutletId(Request $request): ?string
     {
-        $outletId = OutletScope::id($request);
-        if ($outletId) return $outletId;
-        if (OutletScope::isLocked($request)) return null;
-
-        $candidate = $request->input('outlet_id') ?? $request->query('outlet_id');
-        if (!is_string($candidate) || trim($candidate) === '') return null;
-        $candidate = trim($candidate);
-        return Outlet::query()->whereKey($candidate)->exists() ? $candidate : null;
+        return app(PosModifierOutletScope::class)->resolve($request, true);
     }
 
     private function supportsScopeGroup(): bool
@@ -33,86 +27,43 @@ class ModifierController extends Controller
         return Schema::hasTable('pos_modifiers') && Schema::hasColumn('pos_modifiers', 'scope_group_id');
     }
 
-    private function scopeGroupOutletIds(PosModifier $modifier): array
+    private function scopeGroupOutletIds(PosModifier $modifier, Request $request): array
     {
+        $visible = $this->availableOutletIds($request);
         if (!$this->supportsScopeGroup() || !$modifier->scope_group_id) {
-            return [(string) $modifier->outlet_id];
+            return in_array((string) $modifier->outlet_id, $visible, true) ? [(string) $modifier->outlet_id] : [];
         }
 
         return PosModifier::query()
-            ->where("scope_group_id", $modifier->scope_group_id)
-            ->pluck("outlet_id")
+            ->where('scope_group_id', $modifier->scope_group_id)
+            ->whereIn('outlet_id', $visible)
+            ->pluck('outlet_id')
             ->map(fn ($id) => (string) $id)
-            ->filter()
-            ->unique()
-            ->values()
-            ->all();
+            ->filter()->unique()->values()->all();
     }
 
     private function availableOutletIds(Request $request): array
     {
-        $lockedOutletId = OutletScope::id($request);
-        if (OutletScope::isLocked($request) && $lockedOutletId) {
-            return [(string) $lockedOutletId];
-        }
-
-        $query = Outlet::query()
-            ->whereRaw('LOWER(COALESCE(type, ?)) = ?', ['outlet', 'outlet'])
-            ->orderBy('name');
-
-        if (Schema::hasColumn('outlets', 'is_active')) {
-            $query->where(function ($q) {
-                $q->whereNull('is_active')->orWhere('is_active', true);
-            });
-        }
-
-        return $query->pluck('id')
-            ->map(fn ($id) => (string) $id)
-            ->filter()
-            ->values()
-            ->all();
+        return app(PosModifierOutletScope::class)->available($request);
     }
 
     private function resolveTargetOutletIds(Request $request, ?string $defaultOutletId): array
     {
-        $available = $this->availableOutletIds($request);
-        if ($available === []) {
-            return [];
-        }
-
-        if (OutletScope::isLocked($request)) {
-            return $defaultOutletId && in_array((string) $defaultOutletId, $available, true)
-                ? [(string) $defaultOutletId]
-                : [];
-        }
-
-        if ($request->boolean('apply_all_outlets')) {
-            return $available;
-        }
-
-        $ids = [];
-        if ($defaultOutletId) {
-            $ids[] = (string) $defaultOutletId;
-        }
-
-        $rawOutletIds = $request->input('outlet_ids', []);
-        if (is_array($rawOutletIds)) {
-            foreach ($rawOutletIds as $id) {
-                $clean = trim((string) $id);
-                if ($clean !== '') {
-                    $ids[] = $clean;
-                }
-            }
-        }
-
-        return collect($ids)
-            ->unique()
-            ->filter(fn ($id) => in_array((string) $id, $available, true))
-            ->values()
-            ->all();
+        return app(PosModifierOutletScope::class)->targets($request, $defaultOutletId);
     }
 
-    private function serialize(PosModifier $modifier): array
+    private function lockTargetOutlets(array $targetOutletIds): void
+    {
+        // Serialize modifier writes for the same outlet; use stable lock order
+        // for overlapping bulk operations and the targeted restore command.
+        $locked = app(PosModifierOutletScope::class)->activeOutlets()
+            ->whereIn('id', $targetOutletIds)->orderBy('id')->lockForUpdate()->get(['id']);
+        if ($locked->count() !== count($targetOutletIds)) {
+            throw ValidationException::withMessages(['outlet_ids' => ['Outlet target berubah atau tidak aktif. Muat ulang scope.']]);
+        }
+    }
+
+    private function serialize(PosModifier $modifier, Request $request): array
     {
         $modifier->loadMissing(['notes', 'assignments']);
         $assignments = $modifier->assignments->groupBy('assignable_type');
@@ -121,7 +72,7 @@ class ModifierController extends Controller
             'id' => (string) $modifier->id,
             'outlet_id' => (string) $modifier->outlet_id,
             'scope_group_id' => $this->supportsScopeGroup() && $modifier->scope_group_id ? (string) $modifier->scope_group_id : null,
-            'outlet_ids' => $this->scopeGroupOutletIds($modifier),
+            'outlet_ids' => $this->scopeGroupOutletIds($modifier, $request),
             'name' => (string) $modifier->name,
             'is_active' => (bool) $modifier->is_active,
             'sort_order' => (int) ($modifier->sort_order ?? 0),
@@ -148,7 +99,7 @@ class ModifierController extends Controller
             ->orderBy('sort_order')
             ->orderBy('name')
             ->get()
-            ->map(fn (PosModifier $modifier) => $this->serialize($modifier))
+            ->map(fn (PosModifier $modifier) => $this->serialize($modifier, $request))
             ->values();
 
         return ApiResponse::ok(['items' => $items], 'OK');
@@ -205,23 +156,30 @@ class ModifierController extends Controller
         if ($targetOutletIds === []) return ApiResponse::error('Please select at least one outlet', 'OUTLET_REQUIRED', 422);
 
         $isBulkApply = count($targetOutletIds) > 1 || $request->boolean('apply_all_outlets') || !empty($data['outlet_ids']);
-        $scopeGroupId = $isBulkApply && $this->supportsScopeGroup() ? (string) Str::ulid() : null;
+        $modifiers = DB::transaction(function () use ($outletId, $targetOutletIds, $data, $isBulkApply) {
+            $this->lockTargetOutlets($targetOutletIds);
+            $seed = $isBulkApply ? $this->findDuplicateModifier($outletId, $data['name']) : null;
+            // Extend the current group if it exists, never move an existing group
+            // into a new ID just because the user applies it to another outlet.
+            $scopeGroupId = $isBulkApply && $this->supportsScopeGroup()
+                ? (string) ($seed?->scope_group_id ?: Str::ulid()) : null;
 
-        $modifiers = DB::transaction(function () use ($targetOutletIds, $data, $isBulkApply, $scopeGroupId) {
             $items = [];
             foreach ($targetOutletIds as $targetOutletId) {
-                $existing = $isBulkApply ? $this->findDuplicateModifier($targetOutletId, $data['name']) : null;
+                $existing = $isBulkApply
+                    ? $this->findModifierForBulkUpdate($targetOutletId, $scopeGroupId, $data['name'], $data['name'])
+                    : null;
                 $items[] = $this->upsertModifierForOutlet($targetOutletId, $data, $existing, $scopeGroupId);
             }
             return collect($items)->map(fn (PosModifier $modifier) => $modifier->fresh(['notes', 'assignments']))->values();
         });
 
         if ($modifiers->count() === 1) {
-            return ApiResponse::ok($this->serialize($modifiers->first()), 'Modifier created', 201);
+            return ApiResponse::ok($this->serialize($modifiers->first(), $request), 'Modifier created', 201);
         }
 
         return ApiResponse::ok([
-            'items' => $modifiers->map(fn (PosModifier $modifier) => $this->serialize($modifier))->values()->all(),
+            'items' => $modifiers->map(fn (PosModifier $modifier) => $this->serialize($modifier, $request))->values()->all(),
             'applied_outlet_count' => $modifiers->count(),
         ], 'Modifier created for multiple outlets', 201);
     }
@@ -230,7 +188,7 @@ class ModifierController extends Controller
     {
         $modifier = $this->findScopedModifier($request, $id);
         if (!$modifier) return ApiResponse::error('Modifier not found', 'NOT_FOUND', 404);
-        return ApiResponse::ok($this->serialize($modifier), 'OK');
+        return ApiResponse::ok($this->serialize($modifier, $request), 'OK');
     }
 
     public function update(Request $request, string $id)
@@ -243,46 +201,41 @@ class ModifierController extends Controller
         if ($targetOutletIds === []) return ApiResponse::error('Please select at least one outlet', 'OUTLET_REQUIRED', 422);
 
         $isBulkApply = count($targetOutletIds) > 1 || $request->boolean('apply_all_outlets') || !empty($data['outlet_ids']);
-        $oldName = (string) $modifier->name;
-        $existingScopeGroupId = $this->supportsScopeGroup() && $modifier->scope_group_id ? (string) $modifier->scope_group_id : null;
-        $scopeGroupId = null;
+        $modifiers = DB::transaction(function () use ($modifier, $targetOutletIds, $data, $isBulkApply) {
+            $this->lockTargetOutlets($targetOutletIds);
+            $modifier = PosModifier::query()->where('outlet_id', (string) $modifier->outlet_id)
+                ->whereKey($modifier->id)->lockForUpdate()->first();
+            if (!$modifier) {
+                throw ValidationException::withMessages(['id' => ['Modifier telah berubah atau dihapus. Muat ulang.']]);
+            }
 
-        if ($this->supportsScopeGroup() && ($isBulkApply || $existingScopeGroupId)) {
-            $scopeGroupId = (string) ($existingScopeGroupId ?: Str::ulid());
-        }
+            $oldName = (string) $modifier->name;
+            $existingScopeGroupId = $this->supportsScopeGroup() && $modifier->scope_group_id ? (string) $modifier->scope_group_id : null;
+            $scopeGroupId = $this->supportsScopeGroup() && ($isBulkApply || $existingScopeGroupId)
+                ? (string) ($existingScopeGroupId ?: Str::ulid()) : null;
 
-        $modifiers = DB::transaction(function () use ($modifier, $targetOutletIds, $data, $isBulkApply, $oldName, $scopeGroupId) {
             $items = [];
             foreach ($targetOutletIds as $targetOutletId) {
-                $existing = null;
-
                 if ((string) $targetOutletId === (string) $modifier->outlet_id) {
                     $existing = $modifier;
-                } elseif ($scopeGroupId) {
+                } else {
                     $existing = $this->findModifierForBulkUpdate($targetOutletId, $scopeGroupId, $data['name'], $oldName);
-                } elseif ($isBulkApply) {
-                    $existing = $this->findModifierForBulkUpdate($targetOutletId, null, $data['name'], $oldName);
                 }
-
                 $items[] = $this->upsertModifierForOutlet($targetOutletId, $data, $existing, $scopeGroupId);
             }
 
-            if ($scopeGroupId && $this->supportsScopeGroup()) {
-                PosModifier::query()
-                    ->where('scope_group_id', $scopeGroupId)
-                    ->whereNotIn('outlet_id', array_map('strval', $targetOutletIds))
-                    ->delete();
-            }
-
+            // Target-only semantics: an omitted outlet stays unchanged.
+            // Never prune group peers from a partial/current/locked request.
+            // Remove a specific outlet's modifier via its own DELETE endpoint.
             return collect($items)->map(fn (PosModifier $item) => $item->fresh(['notes', 'assignments']))->values();
         });
 
         if ($modifiers->count() === 1) {
-            return ApiResponse::ok($this->serialize($modifiers->first()), 'Modifier updated');
+            return ApiResponse::ok($this->serialize($modifiers->first(), $request), 'Modifier updated');
         }
 
         return ApiResponse::ok([
-            'items' => $modifiers->map(fn (PosModifier $item) => $this->serialize($item))->values()->all(),
+            'items' => $modifiers->map(fn (PosModifier $item) => $this->serialize($item, $request))->values()->all(),
             'applied_outlet_count' => $modifiers->count(),
         ], 'Modifier updated for multiple outlets');
     }
@@ -291,7 +244,13 @@ class ModifierController extends Controller
     {
         $modifier = $this->findScopedModifier($request, $id);
         if (!$modifier) return ApiResponse::error('Modifier not found', 'NOT_FOUND', 404);
-        $modifier->delete();
+
+        DB::transaction(function () use ($modifier) {
+            $this->lockTargetOutlets([(string) $modifier->outlet_id]);
+            PosModifier::query()->where('outlet_id', (string) $modifier->outlet_id)
+                ->whereKey($modifier->id)->delete();
+        });
+
         return ApiResponse::ok(null, 'Modifier deleted');
     }
 
@@ -337,26 +296,38 @@ class ModifierController extends Controller
         $needle = mb_strtolower(trim($name));
         if ($needle === '') return null;
 
-        return PosModifier::query()
+        $matches = PosModifier::query()
             ->where('outlet_id', $outletId)
-            ->whereRaw('LOWER(name) = ?', [$needle])
-            ->with(['notes', 'assignments'])
-            ->first();
+            ->whereRaw('LOWER(TRIM(name)) = ?', [$needle])
+            ->limit(2)->lockForUpdate()->get();
+
+        if ($matches->count() > 1) {
+            throw ValidationException::withMessages(['name' => ['Modifier dengan nama ini ambigu di outlet target; pilih/perbaiki data terlebih dahulu.']]);
+        }
+        return $matches->first();
     }
 
     private function findModifierForBulkUpdate(string $outletId, ?string $scopeGroupId, string $newName, string $oldName): ?PosModifier
     {
         if ($scopeGroupId && $this->supportsScopeGroup()) {
             $byGroup = PosModifier::query()
-                ->where('outlet_id', $outletId)
-                ->where('scope_group_id', $scopeGroupId)
-                ->with(['notes', 'assignments'])
-                ->first();
-            if ($byGroup) return $byGroup;
+                ->where('outlet_id', $outletId)->where('scope_group_id', $scopeGroupId)
+                ->limit(2)->lockForUpdate()->get();
+            if ($byGroup->count() > 1) {
+                throw ValidationException::withMessages(['outlet_ids' => ['Scope group memiliki lebih dari satu modifier di outlet target. Audit sebelum apply.']]);
+            }
+            if ($byGroup->isNotEmpty()) {
+                return $byGroup->first();
+            }
         }
 
-        return $this->findDuplicateModifier($outletId, $newName)
-            ?: $this->findDuplicateModifier($outletId, $oldName);
+        $candidate = $this->findDuplicateModifier($outletId, $newName)
+            ?: ($newName !== $oldName ? $this->findDuplicateModifier($outletId, $oldName) : null);
+        if ($candidate && $this->supportsScopeGroup()
+            && $candidate->scope_group_id && (string) $candidate->scope_group_id !== (string) $scopeGroupId) {
+            throw ValidationException::withMessages(['outlet_ids' => ['Modifier bernama sama di outlet target berada pada group lain. Tidak digabung otomatis.']]);
+        }
+        return $candidate;
     }
 
     private function upsertModifierForOutlet(string $outletId, array $data, ?PosModifier $existing = null, ?string $scopeGroupId = null): PosModifier

@@ -11,6 +11,8 @@ use App\Http\Resources\Api\V1\Product\ProductResource;
 use App\Models\Outlet;
 use App\Models\Product;
 use App\Services\ProductService;
+use App\Services\PosModifierCatalogService;
+use App\Services\PosModifierOutletScope;
 use App\Support\OutletScope;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -47,99 +49,12 @@ class ProductController extends Controller
 
 
     /**
-     * Attach modifier data only when POS explicitly asks for it. This keeps older APKs,
-     * login, and sync payloads unchanged while letting new POS builds render modifier
-     * notes per product/category.
+     * POS listings carry modifier data by default; the normal master-product
+     * listing, login and checkout payloads remain unchanged.
      */
-    private function attachModifierNotesForPos(iterable $products, string $outletId): void
+    private function attachModifierNotesForPos(iterable $products, string $outletId): string
     {
-        $items = collect($products)->filter();
-        if ($items->isEmpty() || trim($outletId) === '') {
-            return;
-        }
-
-        $productIds = $items->pluck('id')->filter()->map(fn ($id) => (string) $id)->unique()->values();
-        $categoryIds = $items->pluck('category_id')->filter()->map(fn ($id) => (string) $id)->unique()->values();
-
-        if ($productIds->isEmpty() && $categoryIds->isEmpty()) {
-            return;
-        }
-
-        $rows = DB::table('pos_modifier_assignments as a')
-            ->join('pos_modifiers as m', 'm.id', '=', 'a.modifier_id')
-            ->leftJoin('pos_modifier_notes as n', 'n.modifier_id', '=', 'm.id')
-            ->where('m.outlet_id', $outletId)
-            ->where('m.is_active', true)
-            ->whereNull('m.deleted_at')
-            ->where(function ($query) use ($productIds, $categoryIds) {
-                if ($productIds->isNotEmpty()) {
-                    $query->orWhere(function ($q) use ($productIds) {
-                        $q->where('a.assignable_type', 'product')->whereIn('a.assignable_id', $productIds->all());
-                    });
-                }
-                if ($categoryIds->isNotEmpty()) {
-                    $query->orWhere(function ($q) use ($categoryIds) {
-                        $q->where('a.assignable_type', 'category')->whereIn('a.assignable_id', $categoryIds->all());
-                    });
-                }
-            })
-            ->orderBy('a.assignable_type')
-            ->orderBy('m.sort_order')
-            ->orderBy('m.name')
-            ->orderBy('n.sort_order')
-            ->select([
-                'a.assignable_type',
-                'a.assignable_id',
-                'm.id as modifier_id',
-                'm.name as modifier_name',
-                'n.note',
-            ])
-            ->get();
-
-        $byProduct = [];
-        $byCategory = [];
-        foreach ($rows as $row) {
-            $target = $row->assignable_type === 'product' ? $byProduct : $byCategory;
-            $key = (string) $row->assignable_id;
-            $target[$key] ??= [];
-            $modifierId = (string) $row->modifier_id;
-            $target[$key][$modifierId] ??= [
-                'id' => $modifierId,
-                'name' => (string) $row->modifier_name,
-                'notes' => [],
-            ];
-            $note = trim((string) ($row->note ?? ''));
-            if ($note !== '' && !in_array($note, $target[$key][$modifierId]['notes'], true)) {
-                $target[$key][$modifierId]['notes'][] = $note;
-            }
-            if ($row->assignable_type === 'product') {
-                $byProduct = $target;
-            } else {
-                $byCategory = $target;
-            }
-        }
-
-        foreach ($items as $product) {
-            $pid = (string) $product->id;
-            $cid = (string) ($product->category_id ?? '');
-            $modifiers = array_values(array_merge(
-                array_values($byCategory[$cid] ?? []),
-                array_values($byProduct[$pid] ?? [])
-            ));
-
-            $notes = [];
-            foreach ($modifiers as $modifier) {
-                foreach ((array) ($modifier['notes'] ?? []) as $note) {
-                    $clean = trim((string) $note);
-                    if ($clean !== '' && !in_array($clean, $notes, true)) {
-                        $notes[] = $clean;
-                    }
-                }
-            }
-
-            $product->setAttribute('modifiers', $modifiers);
-            $product->setAttribute('modifier_notes', $notes);
-        }
+        return app(PosModifierCatalogService::class)->attach($products, $outletId);
     }
 
 
@@ -185,7 +100,9 @@ class ProductController extends Controller
         $filters = $request->validated();
         $forPos = (bool) ($filters['for_pos'] ?? false);
 
-        $outletId = $this->resolveOutletId($request);
+        $outletId = $forPos
+            ? app(PosModifierOutletScope::class)->resolve($request)
+            : $this->resolveOutletId($request);
         if ($forPos && !$outletId) {
             return ApiResponse::error('Please select an outlet', 'OUTLET_REQUIRED', 422);
         }
@@ -193,11 +110,14 @@ class ProductController extends Controller
         $paginator = $this->service->paginateForOutlet((string) ($outletId ?? ''), $filters);
         $products = $paginator->items();
 
-        if ($forPos && (bool) ($filters['include_modifiers'] ?? $request->boolean('include_modifiers'))) {
-            $this->attachModifierNotesForPos($products, (string) $outletId);
+        // Existing APK source sends 1; older for_pos requests without the flag
+        // now receive the same fields. Explicit 0 remains a supported opt-out.
+        $modifierStatus = 'NOT_REQUESTED';
+        if ($forPos && $request->boolean('include_modifiers', true)) {
+            $modifierStatus = $this->attachModifierNotesForPos($products, (string) $outletId);
         }
 
-        return ApiResponse::ok([
+        $response = ApiResponse::ok([
             'items' => ProductResource::collection($products),
             'pagination' => [
                 'current_page' => $paginator->currentPage(),
@@ -206,6 +126,15 @@ class ProductController extends Controller
                 'last_page' => $paginator->lastPage(),
             ],
         ], 'OK');
+
+        if ($forPos) {
+            $response->withHeaders([
+                'X-POS-Resolved-Outlet-Id' => (string) $outletId,
+                'X-POS-Modifier-Status' => $modifierStatus,
+                'Cache-Control' => 'private, no-store, no-cache, must-revalidate, max-age=0',
+            ]);
+        }
+        return $response;
     }
 
     public function store(StoreProductRequest $request)

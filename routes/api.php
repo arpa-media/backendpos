@@ -156,10 +156,10 @@ Route::prefix('v1')->group(function () {
          */
         Route::prefix('pos')->group(function () {
             Route::get('/discounts', [PosController::class, 'discounts'])
-                ->middleware('permission:discount.view');
+                ->middleware('permission_or_snapshot:discount.view');
 
             Route::get('/squad-users', [PosController::class, 'squadUsers'])
-                ->middleware('permission:discount.view');
+                ->middleware('permission_or_snapshot:discount.view');
 
             Route::post('/open-bills/verify-delete-pin', [UserManagementController::class, 'verifyOutletDeleteBillPin'])
                 ->middleware('permission_or_snapshot:sale.cancel.approve');
@@ -402,7 +402,7 @@ Route::put('/outlet', [OutletController::class, 'update'])
          */
         Route::prefix('products')->group(function () {
             Route::get('/', [ProductController::class, 'index'])
-                ->middleware('permission:product.view');
+                ->middleware('permission_or_snapshot:product.view');
 
             Route::post('/', [ProductController::class, 'store'])
                 ->middleware('permission:product.create');

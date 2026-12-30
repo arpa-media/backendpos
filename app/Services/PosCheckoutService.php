@@ -980,6 +980,15 @@ class PosCheckoutService
             }
 
             if ($selectedSquadPackage !== null) {
+                // A committed retry has already returned above. A new SQUAD sale
+                // must have a retained discount row (including soft-deleted rows)
+                // so the quota FK can be persisted atomically with the sale.
+                if (!$selectedSquadDiscountModel) {
+                    throw ValidationException::withMessages([
+                        'discounts' => ['Referensi paket Discount Squad tidak ditemukan. Sinkronisasi belum disimpan; hubungi admin.'],
+                    ]);
+                }
+
                 $discountSquadService = app(DiscountSquadService::class);
                 $selectedSquadUser = $discountSquadService->findUserByNisj($discountSquadNisjInput);
 
@@ -1370,9 +1379,9 @@ class PosCheckoutService
 
                 // Multiple packages snapshot (json)
                 'discounts_snapshot' => (!empty($discountSnapshots) || $usePackages) ? $discountSnapshots : null,
-                'discount_squad_user_id' => $selectedSquadUser ? (string) $selectedSquadUser->id : null,
-                'discount_squad_nisj' => $selectedSquadUser ? (string) ($selectedSquadUser->nisj ?? '') : null,
-                'discount_squad_name' => $selectedSquadUser ? (string) ($selectedSquadUser->name ?? '') : null,
+                'discount_squad_user_id' => $selectedSquadUser?->userId,
+                'discount_squad_nisj' => $selectedSquadUser?->nisj,
+                'discount_squad_name' => $selectedSquadUser?->snapshotName(),
                 'discount_squad_period_key' => $selectedSquadPeriodKey,
 
                 // Backward compat
@@ -1433,7 +1442,9 @@ class PosCheckoutService
             ]);
 
             if ($selectedSquadDiscountModel && $selectedSquadUser) {
-                app(DiscountSquadService::class)->registerUsage($selectedSquadDiscountModel, $sale, $selectedSquadUser);
+                app(DiscountSquadService::class)->registerUsage(
+                    $selectedSquadDiscountModel, $sale, $selectedSquadUser, $selectedSquadPeriodKey
+                );
             }
 
             return $sale->load(['items', 'payments', 'customer', 'outlet']);

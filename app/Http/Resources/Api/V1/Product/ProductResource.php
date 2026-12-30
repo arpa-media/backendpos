@@ -44,9 +44,9 @@ class ProductResource extends JsonResource
             'variants' => ProductVariantResource::collection($this->whenLoaded('variants')),
             'addons' => AddonResource::collection($this->whenLoaded('addons')),
 
-            // POS modifier notes are intentionally opt-in. They are only attached by
-            // ProductController when include_modifiers=1 is requested, so legacy APK login
-            // and normal product payloads stay slim.
+            // Only POS catalog reads attach these optional fields. Missing flag on
+            // for_pos=1 defaults to enabled; explicit include_modifiers=0 and normal
+            // product reads keep the original slim payload.
             'modifier_notes' => $this->when(isset($p->modifier_notes), fn () => array_values((array) ($p->modifier_notes ?? []))),
             'modifiers' => $this->when(isset($p->modifiers), fn () => array_values((array) ($p->modifiers ?? []))),
 

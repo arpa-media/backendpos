@@ -27,7 +27,7 @@ class HrRecruitmentMasterI09Service
             'periods' => $periods,
             'default_period' => $default,
             'outlets' => $this->scope->options($request),
-            'regions' => $rows->pluck('region')->filter()->unique()->sort()->values()->all(),
+            'regions' => app(HrRegionService::class)->recruitmentReferences($request, $rows->pluck('region')->filter()->values()->all()),
             'positions' => $rows->pluck('position')->filter()->unique()->sort()->values()->all(),
             'sources' => $rows->pluck('job_source')->filter()->unique()->sort()->values()->all(),
             'source_template' => 'Template_REKRUTMEN_Toko Kopi Jaya.xlsx',
@@ -77,7 +77,8 @@ class HrRecruitmentMasterI09Service
         }
 
         $allowed = $this->scope->allowedOutletIds($request);
-        if ($allowed === []) return [];
+        if (empty($allowed)) return [];
+        $regionLabels = app(HrRegionService::class)->labelsForOutletIds($allowed);
 
         $base = DB::table('HR_applications as a')
             ->join('HR_recruitments as r', 'r.id', '=', 'a.recruitment_id')
@@ -127,7 +128,7 @@ class HrRecruitmentMasterI09Service
         $practicalsByApp = $practicals->groupBy('application_id');
         $eventsByApp = $events->groupBy('application_id');
 
-        return $base->map(function ($row) use ($schedulesByApp, $presenceBySchedule, $interviewsByApp, $practicalsByApp, $eventsByApp): array {
+        return $base->map(function ($row) use ($schedulesByApp, $presenceBySchedule, $interviewsByApp, $practicalsByApp, $eventsByApp, $regionLabels): array {
             $appId = (string) $row->id;
             $appSchedules = collect($schedulesByApp->get($appId, collect()));
             $interviewSchedules = $appSchedules->where('flow_type', 'interview')->sortBy('sequence_no')->values();
@@ -181,7 +182,7 @@ class HrRecruitmentMasterI09Service
                 'month' => $month,
                 'name' => (string) $row->applicant_name,
                 'nik' => (string) ($row->nik ?? ''),
-                'region' => $this->region((string) $row->destination_name, (string) ($row->destination_address ?? '')),
+                'region' => $regionLabels[(string)$row->destination_outlet_id]['region_name'] ?? HrRegionService::UNASSIGNED,
                 'interview_mode' => $interviewMode,
                 'phone' => (string) ($row->phone ?? ''),
                 'position' => (string) $row->position_name,
@@ -224,7 +225,7 @@ class HrRecruitmentMasterI09Service
     {
         $period = trim((string) ($filters['period'] ?? ''));
         $outletId = trim((string) ($filters['outlet_id'] ?? ''));
-        $region = strtoupper(trim((string) ($filters['region'] ?? '')));
+        $region = HrRegionService::nameKey((string) ($filters['region'] ?? ''));
         $position = strtoupper(trim((string) ($filters['position'] ?? '')));
         $source = strtoupper(trim((string) ($filters['source'] ?? '')));
         $search = strtoupper(trim((string) ($filters['search'] ?? '')));
@@ -233,7 +234,7 @@ class HrRecruitmentMasterI09Service
         return $rows->filter(function (array $r) use ($period, $outletId, $region, $position, $source, $search): bool {
             if ($period !== '' && (string) $r['period'] !== $period) return false;
             if ($outletId !== '' && (string) $r['destination_outlet_id'] !== $outletId) return false;
-            if ($region !== '' && strtoupper((string) $r['region']) !== $region) return false;
+            if ($region !== '' && HrRegionService::nameKey((string) $r['region']) !== $region) return false;
             if ($position !== '' && strtoupper((string) $r['position']) !== $position) return false;
             if ($source !== '' && strtoupper((string) $r['job_source']) !== $source) return false;
             if ($search !== '') {
@@ -367,20 +368,7 @@ class HrRecruitmentMasterI09Service
         };
     }
 
-    private function region(string $name, string $address): string
-    {
-        $text = strtoupper($name.' '.$address);
-        $rules = [
-            'BALI' => ['BALI','DENPASAR','KUTA','BADUNG','SEMINYAK','CANGGU'],
-            'MALANG' => ['MALANG','SUHAT','KLOJEN','SAWOJAJAR','KEPUNDUNG','MOG','TENES','IJEN'],
-            'BANDUNG' => ['BANDUNG','DAGO','BRAGA'],
-            'BANJARMASIN' => ['BANJARMASIN','BANJARBARU'],
-            'JAKARTA' => ['JAKARTA'],
-        ];
-        foreach ($rules as $region => $needles) foreach ($needles as $needle) if (str_contains($text, $needle)) return $region;
-        return strtoupper(trim($name)) ?: '-';
-    }
-
+    // Wilayah is resolved from the canonical master in projection().
     private function isResigned(object $row): bool
     {
         $status = strtolower(trim((string) ($row->squad_status ?? '')));

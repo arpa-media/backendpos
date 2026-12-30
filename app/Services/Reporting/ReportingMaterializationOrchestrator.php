@@ -602,7 +602,9 @@ class ReportingMaterializationOrchestrator
         ]);
         $this->planDailyChunks($runId,$outlets,$from,$to,$outletChunk,$dateChunk,$mode);
         if(in_array($pipeline,['full','hourly'],true)) $this->planHourlyChunks($runId,$outlets,$from,$to,$outletChunk,$dateChunk,'pending_stage');
-        if(in_array($pipeline,['full','monthly'],true)) $this->planMonthlyChunks($runId,$outlets,$from,$to,$outletChunk,'pending_stage');
+        $monthlyTo = $trigger === OutletMaterializationInitializer::TRIGGER
+            ? CarbonImmutable::parse($to)->subDay()->toDateString() : $to;
+        if(in_array($pipeline,['full','monthly'],true)) $this->planMonthlyChunks($runId,$outlets,$from,$monthlyTo,$outletChunk,'pending_stage');
         $this->syncRunProgress($runId);
         return $runId;
     }
@@ -611,6 +613,10 @@ class ReportingMaterializationOrchestrator
     {
         $ids=json_decode((string)$chunk->outlet_ids,true) ?: [];
         $this->touchLease((string)$chunk->id,$workerToken,$leaseSeconds);
+        if ($run->trigger === OutletMaterializationInitializer::TRIGGER) {
+            $this->performOutletInitChunk($run,$chunk,$ids,$workerToken,$leaseSeconds);
+            return;
+        }
         if($chunk->stage==='daily') {
             $options=['outlet_chunk'=>max(1,count($ids)),'date_chunk_days'=>max(1,CarbonImmutable::parse($chunk->date_from)->diffInDays(CarbonImmutable::parse($chunk->date_to))+1)];
             if($run->mode==='force_rebuild') {
@@ -632,7 +638,86 @@ class ReportingMaterializationOrchestrator
         $this->touchLease((string)$chunk->id,$workerToken,$leaseSeconds);
     }
 
-    private function handleChunkFailure(object $run,object $chunk,string $workerToken,\Throwable $e,int $maxAttempts,int $baseBackoff,int $durationMs): void
+    /**
+     * Internal outlet-init only. Verify coverage, retain every already-ready
+     * date/generation and recompute dirty days from existing raw sales/index.
+     */
+    private function performOutletInitChunk(object $run,object $chunk,array $ids,string $workerToken,int $leaseSeconds): void
+    {
+        $initializer=app(OutletMaterializationInitializer::class);
+        $from=(string)$chunk->date_from; $to=(string)$chunk->date_to;
+        if (json_decode((string)$run->outlet_ids,true)!==$ids
+            || $from < (string)$run->date_from || $to > (string)$run->date_to
+            || !$initializer->validQueuedScope($ids,$from,$to)
+            || $run->mode!=='missing_only' || $run->pipeline!=='full') {
+            throw new \RuntimeException('Outlet init scope changed or invalid; no materialization performed.');
+        }
+        if ($chunk->stage==='daily') {
+            $this->refreshOutletInitDirtyDays($ids,$from,$to);
+        } elseif ($chunk->stage==='hourly' || $chunk->stage==='monthly') {
+            if ($chunk->stage==='monthly' && ($to >= (string)$run->date_to
+                || $from !== CarbonImmutable::parse((string)$chunk->business_month)->startOfMonth()->toDateString()
+                || $to !== CarbonImmutable::parse($from)->endOfMonth()->toDateString())) {
+                throw new \RuntimeException('Outlet init monthly period is not closed.');
+            }
+            // A sale may sync between stages. Re-evaluate only dirty daily
+            // dates before reading hourly/monthly, never acknowledge refresh flags.
+            $this->refreshOutletInitDirtyDays($ids,$from,$to);
+            for ($d=CarbonImmutable::parse($from);$d->lte(CarbonImmutable::parse($to));$d=$d->addDay()) {
+                $date=$d->toDateString();
+                $this->touchLease((string)$chunk->id,$workerToken,$leaseSeconds);
+                if (!($this->hourly->readContractStatus($ids,$date)['ready']??false)) {
+                    $this->hourly->refreshDate($ids,$date);
+                    if (!($this->hourly->readContractStatus($ids,$date)['ready']??false)) {
+                        throw new \RuntimeException('Outlet init hourly readiness not achieved: '.$date);
+                    }
+                }
+            }
+            if ($chunk->stage==='monthly') {
+                if (($this->monthly->readContractStatus($ids,$from)['ready']??false)!==true) {
+                    $this->monthly->refreshMonth($ids,$from);
+                }
+                if (($this->monthly->readContractStatus($ids,$from)['ready']??false)!==true) {
+                    throw new \RuntimeException('Outlet init monthly readiness not achieved: '.$from);
+                }
+            }
+        } else {
+            throw new \RuntimeException('Invalid outlet init stage.');
+        }
+        $this->touchLease((string)$chunk->id,$workerToken,$leaseSeconds);
+    }
+
+    private function refreshOutletInitDirtyDays(array $ids,string $from,string $to): void
+    {
+        $tz=config('app.timezone','Asia/Jakarta');
+        $status=$this->daily->readContractStatus($ids,$from,$to,$tz);
+        if (($status['ready']??false)===true) return;
+
+        // Merge consecutive dirty dates so an empty new outlet can be built
+        // efficiently without touching ready historical days.
+        $dirty=array_values(array_unique($status['dirty_business_dates']??[]));
+        sort($dirty);
+        if ($dirty===[]) throw new \RuntimeException('Outlet init daily readiness unknown.');
+        $windows=[];
+        foreach ($dirty as $date) {
+            if (!is_string($date) || $date<$from || $date>$to) throw new \RuntimeException('Outlet init dirty date outside scope.');
+            $last=count($windows)-1;
+            if ($last>=0 && CarbonImmutable::parse($windows[$last][1])->addDay()->toDateString()===$date) {
+                $windows[$last][1]=$date;
+            } else {
+                $windows[]=[$date,$date];
+            }
+        }
+        foreach ($windows as [$start,$end]) {
+            $this->daily->refreshExactCoverage($ids,$start,$end,$tz,['outlet_chunk'=>1,'date_chunk_days'=>min(31,(int)CarbonImmutable::parse($start)->diffInDays(CarbonImmutable::parse($end))+1)]);
+        }
+        if (($this->daily->readContractStatus($ids,$from,$to,$tz)['ready']??false)!==true) {
+            throw new \RuntimeException('Outlet init daily readiness not achieved: '.$from.' / '.$to);
+        }
+    }
+
+    private function handleChunkFailure(object $run,object $chunk,string $workerToken,
+        \Throwable $e,int $maxAttempts,int $baseBackoff,int $durationMs): void
     {
         $fresh=DB::table('report_materialization_run_chunks')->where('id',$chunk->id)->first();
         $attempts=(int)($fresh->attempts ?? 1); $message=mb_substr($e->getMessage(),0,5000);
@@ -685,7 +770,11 @@ class ReportingMaterializationOrchestrator
         if(!DB::table('report_materialization_run_chunks')->where('run_id',$runId)->where('stage',$next)->exists()) {
             $ids=json_decode((string)$run->outlet_ids,true) ?: [];
             if($next==='hourly') $this->planHourlyChunks($runId,$ids,(string)$run->date_from,(string)$run->date_to,(int)$run->outlet_chunk,(int)$run->date_chunk,'pending_stage');
-            else $this->planMonthlyChunks($runId,$ids,(string)$run->date_from,(string)$run->date_to,(int)$run->outlet_chunk,'pending_stage');
+            else {
+                $monthlyTo = $run->trigger === OutletMaterializationInitializer::TRIGGER
+                    ? CarbonImmutable::parse($run->date_to)->subDay()->toDateString() : (string)$run->date_to;
+                $this->planMonthlyChunks($runId,$ids,(string)$run->date_from,$monthlyTo,(int)$run->outlet_chunk,'pending_stage');
+            }
         }
         $this->activateStageLocked($run,$next);
         DB::table('report_materialization_runs')->where('id',$runId)->update(['current_stage'=>$next,'current_label'=>null,'updated_at'=>now()]);
@@ -884,13 +973,28 @@ class ReportingMaterializationOrchestrator
         $request = DB::table('report_materialization_recovery_requests')->where('status','queued')->orderBy('created_at')->lockForUpdate()->first();
         if (! $request) return;
         $ids = json_decode((string) $request->outlet_ids, true) ?: [];
+        $trigger = 'demand';
+        $extra = [];
+        if ((string)$request->pipeline === OutletMaterializationInitializer::PIPELINE) {
+            // Internal HR create/CLI recovery only, never broaden an empty or
+            // deleted outlet scope into the existing ALL-outlet fallback.
+            $initializer=app(OutletMaterializationInitializer::class);
+            if (!is_array($ids) || !$initializer->validQueuedScope($ids,(string)$request->date_from,(string)$request->date_to)) {
+                DB::table('report_materialization_recovery_requests')->where('id',$request->id)->update([
+                    'status'=>'failed','completed_at'=>now(),'updated_at'=>now(),
+                ]);
+                return;
+            }
+            $trigger=OutletMaterializationInitializer::TRIGGER;
+            $extra=['outlet_chunk'=>1];
+        }
         $runId = $this->createRunUnlocked([
             'date_from' => (string) $request->date_from,
             'date_to' => (string) $request->date_to,
             'outlet_ids' => $ids,
             'pipeline' => (string) $request->pipeline,
             'mode' => 'missing_only',
-        ], $request->requested_by ? (string) $request->requested_by : null, 'demand');
+        ] + $extra, $request->requested_by ? (string) $request->requested_by : null, $trigger);
         $this->prioritizeRunCoverageLocked($runId, (string) $request->pipeline, $ids, (string) $request->date_from, (string) $request->date_to);
         DB::table('report_materialization_recovery_requests')->where('id',$request->id)->update([
             'status'=>'attached','run_id'=>$runId,'attached_at'=>now(),'updated_at'=>now(),

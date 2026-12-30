@@ -7,8 +7,9 @@ use App\Http\Resources\Api\V1\Common\ApiResponse;
 use App\Services\HumanResource\HrOutletStaffingService;
 use App\Services\HumanResource\HrV13I04OutletCompanyService;
 use Illuminate\Http\Request;
-use Illuminate\Support\Carbon;
+use App\Services\HumanResource\HrRegionService;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
@@ -51,13 +52,14 @@ class HrOutletController extends Controller
             ->get();
 
         $staffingByOutletId = $this->staffing->summariesForOutlets($rows);
+        $regionsByOutletId = app(HrRegionService::class)->labelsForOutletIds($rows->pluck('id')->map(fn ($id) => (string) $id)->all());
 
-        $items = $rows->map(function ($row) use ($staffingByOutletId) {
+        $items = $rows->map(function ($row) use ($staffingByOutletId, $regionsByOutletId) {
             $staffing = $staffingByOutletId[(string) $row->id] ?? [];
             $counts = collect($staffing['rows'] ?? [])->mapWithKeys(fn ($item) => [
                 (string) ($item['role'] ?? 'LAINNYA') => (int) ($item['actual'] ?? 0),
             ])->all();
-            return $this->formatOutlet($row, $counts, $staffing);
+            return $this->formatOutlet($row, $counts, $staffing, $regionsByOutletId[(string)$row->id] ?? []);
         })->values();
 
         return ApiResponse::ok(['items' => $items], 'OK');
@@ -79,7 +81,8 @@ class HrOutletController extends Controller
             (string) ($item['role'] ?? 'LAINNYA') => (int) ($item['actual'] ?? 0),
         ])->all();
 
-        return ApiResponse::ok($this->formatOutlet($row, $counts, $staffing), 'OK');
+        $region = app(HrRegionService::class)->labelsForOutletIds([(string)$row->id])[(string)$row->id] ?? [];
+        return ApiResponse::ok($this->formatOutlet($row, $counts, $staffing, $region), 'OK');
     }
 
     public function store(Request $request)
@@ -182,6 +185,10 @@ class HrOutletController extends Controller
             'longitude' => $request->input('longitude') !== null && $request->input('longitude') !== '' ? $request->input('longitude') : null,
             'radius_m' => $request->input('radius_m') ?: null,
         ];
+        // Legacy clients omit region_id; preserve existing assignment.
+        if (array_key_exists('region_id', $request->all()) && app(HrRegionService::class)->ready()) {
+            $payload['region_id'] = $request->input('region_id') ?: null;
+        }
 
         foreach (['phone', 'is_hr_source', 'is_compatibility_stub', 'is_active'] as $column) {
             if (!Schema::hasColumn(self::TABLE, $column)) continue;
@@ -200,7 +207,7 @@ class HrOutletController extends Controller
         return in_array($normalized, self::TYPES, true) ? $normalized : null;
     }
 
-    private function formatOutlet(object $row, array $roleCounts = [], array $staffing = []): array
+    private function formatOutlet(object $row, array $roleCounts = [], array $staffing = [], array $region = []): array
     {
         ksort($roleCounts, SORT_NATURAL | SORT_FLAG_CASE);
         $total = array_sum(array_map('intval', $roleCounts));
@@ -211,6 +218,9 @@ class HrOutletController extends Controller
             'name' => $row->name ?? '',
             'type' => $row->type ?? 'outlet',
             'address' => $row->address ?? '',
+            'region_id' => $region['region_id'] ?? null,
+            'region_name' => $region['region_name'] ?? null,
+            'region_is_active' => $region['region_is_active'] ?? null,
             'phone' => $row->phone ?? '',
             'timezone' => $row->timezone ?? 'Asia/Jakarta',
             'latitude' => $row->latitude ?? null,

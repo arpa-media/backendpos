@@ -33,10 +33,11 @@ Route::prefix('api/v1')->middleware(['api'])->group(function () {
         Route::prefix('human-resource')->middleware('permission:auth.me')->group(function () {
             Route::get('/dashboard', [HrDashboardController::class, 'index']);
             Route::get('/outlets', [HrOutletController::class, 'index']);
-            Route::post('/outlets', [HrOutletController::class, 'store'])->middleware('permission_or_snapshot:hr.outlet.create');
+            Route::post('/outlets', [HrOutletController::class, 'store',])
+                ->middleware(\App\Http\Middleware\HrOutletMaterializationAfterCreate::class)->middleware(['permission_or_snapshot:hr.outlet.create', \App\Http\Middleware\HrOutletRegionTransaction::class]);
             Route::get('/outlets/{id}', [HrOutletController::class, 'show']);
-            Route::put('/outlets/{id}', [HrOutletController::class, 'update'])->middleware('permission_or_snapshot:hr.outlet.update');
-            Route::post('/outlets/{id}', [HrOutletController::class, 'update'])->middleware('permission_or_snapshot:hr.outlet.update');
+            Route::put('/outlets/{id}', [HrOutletController::class, 'update'])->middleware(['permission_or_snapshot:hr.outlet.update', \App\Http\Middleware\HrOutletRegionTransaction::class]);
+            Route::post('/outlets/{id}', [HrOutletController::class, 'update'])->middleware(['permission_or_snapshot:hr.outlet.update', \App\Http\Middleware\HrOutletRegionTransaction::class]);
             Route::delete('/outlets/{id}', [HrOutletController::class, 'destroy'])->middleware('permission_or_snapshot:hr.outlet.delete');
 
             Route::get('/master-data/options', [HrMasterDataController::class, 'options']);
