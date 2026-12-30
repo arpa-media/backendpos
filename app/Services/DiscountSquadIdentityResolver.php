@@ -57,19 +57,25 @@ final class DiscountSquadIdentityResolver
 
     private function eligibleSquads(): Builder
     {
-        // Ambiguity is checked against ALL non-deleted rows (including inactive).
-        // Never choose an arbitrary squad if one NISJ identifies multiple people.
-        $uniqueKeys = $this->nonDeletedSquads()
-            ->selectRaw('LOWER(TRIM(nisj))')
-            ->groupByRaw('LOWER(TRIM(nisj))')
-            ->havingRaw('COUNT(*) = 1');
+        // I01-HF01: avoid MySQL's grouped IN/HAVING semijoin rewrite
+        // (production SQLSTATE 42000 / 1055 under ONLY_FULL_GROUP_BY).
+        // An active row is eligible only if no OTHER non-deleted HR row
+        // (including an inactive row) has the same normalized NISJ.
+        // HR_squads.id is the existing primary key; never guess an identity.
+        $table = $this->squadTable();
 
-        return DB::table($this->squadTable() . ' as s')
+        return DB::table($table . ' as s')
             ->whereNull('s.deleted_at')
             ->whereRaw("LOWER(TRIM(s.status)) = 'active'")
             ->whereNotNull('s.nisj')
             ->whereRaw("TRIM(s.nisj) <> ''")
-            ->whereIn(DB::raw('LOWER(TRIM(s.nisj))'), $uniqueKeys)
+            ->whereNotExists(function (Builder $duplicate) use ($table) {
+                $duplicate->selectRaw('1')
+                    ->from($table . ' as d')
+                    ->whereNull('d.deleted_at')
+                    ->whereRaw('LOWER(TRIM(d.nisj)) = LOWER(TRIM(s.nisj))')
+                    ->whereColumn('d.id', '<>', 's.id');
+            })
             ->select(['s.id', 's.nisj', 's.full_name']);
     }
 
@@ -161,14 +167,16 @@ final class DiscountSquadIdentityResolver
     public function diagnostics(): array
     {
         $nonDeleted = $this->nonDeletedSquads();
-        $duplicates = (clone $nonDeleted)->selectRaw('LOWER(TRIM(nisj)) AS identity_key')
-            ->groupByRaw('LOWER(TRIM(nisj))')->havingRaw('COUNT(*) > 1');
+        // Strict-mode-safe diagnostic: select only the aggregate, then filter
+        // its count in the outer derived query. No HAVING or grouped IN.
+        $duplicates = (clone $nonDeleted)->selectRaw('COUNT(*) AS identity_count')
+            ->groupByRaw('LOWER(TRIM(nisj))');
 
         return [
             'table' => $this->squadTable(),
             'active_with_nisj' => (clone $nonDeleted)->whereRaw("LOWER(TRIM(status)) = 'active'")->count(),
             'eligible_unique' => $this->eligibleSquads()->count(),
-            'duplicate_nisj_groups' => DB::query()->fromSub($duplicates, 'duplicate_keys')->count(),
+            'duplicate_nisj_groups' => DB::query()->fromSub($duplicates, 'duplicate_keys')->where('identity_count', '>', 1)->count(),
             'active_without_nisj' => DB::table($this->squadTable())
                 ->whereNull('deleted_at')->whereRaw("LOWER(TRIM(status)) = 'active'")
                 ->where(function (Builder $q) {
