@@ -90,26 +90,34 @@ class PosController extends Controller
 
     public function squadUsers(Request $request)
     {
-        $q = trim((string) (
-            $request->input('q')
-            ?? $request->input('query')
-            ?? $request->input('search')
-            ?? $request->input('nisj')
-            ?? ''
-        ));
-        $limit = max(1, min(10, (int) $request->integer('limit', 10)));
-
-        if ($q === '') {
-            return ApiResponse::ok(['items' => []], 'OK');
+        // FIX-POS-3 I01: preserve all deployed query aliases and the data.items payload.
+        // Matrix middleware authorizes this exact endpoint before any identity query.
+        $contract = \App\Support\FixPos3I01SquadLookupContract::class;
+        try {
+            $parsed = $contract::parse($request->only(['q', 'query', 'search', 'nisj', 'keyword', 'term', 'limit']));
+        } catch (\InvalidArgumentException) {
+            return ApiResponse::error('Parameter pencarian NISJ tidak valid.', 'SQUAD_LOOKUP_INVALID_QUERY', 422)
+                ->withHeaders(['Cache-Control' => $contract::CACHE, 'X-POS-Squad-Lookup-Status' => 'INVALID_QUERY']);
+        }
+        if ($parsed['q'] === '') {
+            return ApiResponse::ok(['items' => []], 'OK')
+                ->withHeaders(['Cache-Control' => $contract::CACHE, 'X-POS-Squad-Lookup-Status' => 'EMPTY_QUERY']);
         }
 
-        return ApiResponse::ok([
-            'items' => $this->discountSquadService->searchUsers(
-                $q,
-                $limit,
-                $this->discountSquadService->resolveOutletTimezone(OutletScope::id($request))
-            )->all(),
-        ], 'OK');
+        try {
+            // SetOutletTimezone has validated this value already; do not read the raw outlet timezone again.
+            $timezone = $contract::timezone($request->attributes->get('outlet_timezone'), config('app.timezone', 'Asia/Jakarta'));
+            $items = $this->discountSquadService->searchUsers($parsed['q'], $parsed['limit'], $timezone)->all();
+            return ApiResponse::ok(['items' => $items], 'OK')->withHeaders([
+                'Cache-Control' => $contract::CACHE,
+                'X-POS-Squad-Lookup-Status' => $items === [] ? 'NO_MATCH' : 'MATCH',
+            ]);
+        } catch (\Throwable $error) {
+            // Do not return an empty success for SQL/schema outages, nor print search terms/bindings.
+            \Illuminate\Support\Facades\Log::warning('FIX-POS-3 I01 squad lookup unavailable', $contract::failureMeta($error));
+            return ApiResponse::error('Pencarian Discount Squad belum tersedia. Hubungi admin.', 'SQUAD_LOOKUP_UNAVAILABLE', 503)
+                ->withHeaders(['Cache-Control' => $contract::CACHE, 'X-POS-Squad-Lookup-Status' => 'UNAVAILABLE']);
+        }
     }
 
     public function checkout(CheckoutRequest $request)

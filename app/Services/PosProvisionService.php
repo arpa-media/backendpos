@@ -286,12 +286,18 @@ class PosProvisionService
         ];
     }
 
-    protected function buildTransactionSnapshot(Outlet $outlet, string $channel = SalesChannels::DINE_IN): array
+    /**
+     * Product part of the actual provision snapshot. No tax fallback,
+     * token creation or user provisioning is needed to audit this payload.
+     */
+    public function modifierProvisionCatalog(Outlet $outlet, string $channel): array
     {
         $outletId = (string) $outlet->id;
-        $outletCode = strtoupper(trim((string) ($outlet->code ?? '')));
-        $channel = strtoupper(trim($channel ?: SalesChannels::DINE_IN));
+        $channel = strtoupper(trim($channel));
         $supportedChannels = $this->supportedProvisionChannels();
+        if (trim($outletId) === '' || !in_array($channel, $supportedChannels, true)) {
+            throw new \InvalidArgumentException('Outlet and valid channel required');
+        }
 
         $products = Product::query()
             ->where('is_active', true)
@@ -318,6 +324,23 @@ class PosProvisionService
             ])
             ->orderBy('name')
             ->get();
+
+        // I02: use the same outlet-local modifier projection as GET /products.
+        // Keep provisioning available when only the optional modifier schema
+        // is unavailable. Never substitute another outlet's configuration.
+        try {
+            $modifierStatus = app(PosModifierCatalogService::class)->attach($products, $outletId);
+        } catch (\Throwable $e) {
+            Log::warning('POS provision modifier projection unavailable', [
+                'outlet_id' => $outletId, 'channel' => $channel,
+                'error_type' => get_class($e),
+            ]);
+            $modifierStatus = 'PROJECTION_UNAVAILABLE';
+            foreach ($products as $product) {
+                $product->setAttribute('modifiers', []);
+                $product->setAttribute('modifier_notes', []);
+            }
+        }
 
         $categoryMap = [];
         $productRows = [];
@@ -372,6 +395,8 @@ class PosProvisionService
                     'updated_at' => optional($category->updated_at)->toIso8601String(),
                 ] : null,
                 'variants' => $variants,
+                'modifiers' => array_values((array) ($product->modifiers ?? [])),
+                'modifier_notes' => array_values((array) ($product->modifier_notes ?? [])),
             ];
         }
 
@@ -379,6 +404,20 @@ class PosProvisionService
             ->sortBy(fn (array $row) => $row['name'] ?? $row['id'])
             ->values()
             ->all();
+
+        return [
+            'categories' => $categories,
+            'products' => $productRows,
+            'modifier_catalog_status' => $modifierStatus,
+        ];
+    }
+
+    protected function buildTransactionSnapshot(Outlet $outlet, string $channel = SalesChannels::DINE_IN): array
+    {
+        $outletId = (string) $outlet->id;
+        $outletCode = strtoupper(trim((string) ($outlet->code ?? '')));
+        $channel = strtoupper(trim($channel ?: SalesChannels::DINE_IN));
+        $catalog = $this->modifierProvisionCatalog($outlet, $channel);
 
         $paymentMethods = PaymentMethod::query()
             ->where('is_active', true)
@@ -447,8 +486,9 @@ class PosProvisionService
             ],
             'outlet_code' => $outletCode,
             'channel' => $channel,
-            'categories' => $categories,
-            'products' => $productRows,
+            'categories' => $catalog['categories'],
+            'products' => $catalog['products'],
+            'modifier_catalog_status' => $catalog['modifier_catalog_status'],
             'paymentMethods' => $paymentMethods,
             'discountPackages' => $discountPackages,
             'tax' => $tax,

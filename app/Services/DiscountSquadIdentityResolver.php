@@ -22,21 +22,32 @@ final class DiscountSquadIdentityResolver
             return $this->resolvedTable;
         }
 
-        // Inspect the physical name. MySQL on Windows can report both
-        // hasTable('HR_squads') and hasTable('hr_squads') for ONE table.
+        // FIX-POS-3 I01: resolve only the physical HR master in the SELECTED DB.
+        // Avoid enumerating all schemas/tables. A case-sensitive Linux server
+        // may have HR_squads, hr_squads, or both; two masters remain ambiguous.
         $connection = DB::connection();
+        $prefix = $connection->getTablePrefix();
+        $physicalKey = strtolower($prefix . 'hr_squads');
         $matches = [];
-        foreach (Schema::getTables() as $table) {
-            $name = (string) ($table['name'] ?? '');
-            if (strcasecmp($name, 'hr_squads') !== 0) {
-                continue;
+        if (in_array($connection->getDriverName(), ['mysql', 'mariadb'], true)) {
+            // BINARY schema comparison prevents selecting another DB that
+            // differs only in casing. DB metadata is read-only.
+            $rows = $connection->select(
+                "SELECT TABLE_NAME AS physical_name FROM information_schema.TABLES
+                 WHERE BINARY TABLE_SCHEMA = BINARY DATABASE()
+                   AND LOWER(TABLE_NAME) = ? AND TABLE_TYPE = 'BASE TABLE'",
+                [$physicalKey]
+            );
+            foreach ($rows as $row) {
+                $name = (string) ($row->physical_name ?? '');
+                if (strtolower($name) === $physicalKey) $matches[] = substr($name, strlen($prefix));
             }
-            if (in_array($connection->getDriverName(), ['mysql', 'mariadb'], true)
-                && !empty($table['schema'])
-                && (string) $table['schema'] !== $connection->getDatabaseName()) {
-                continue;
+        } else {
+            // Non-production/SQLite tooling: preserve the supported Laravel introspection path.
+            foreach (Schema::getTables() as $table) {
+                $name = (string) ($table['name'] ?? '');
+                if (strtolower($name) === $physicalKey) $matches[] = substr($name, strlen($prefix));
             }
-            $matches[] = $name;
         }
         $matches = array_values(array_unique($matches));
 

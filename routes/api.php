@@ -158,8 +158,9 @@ Route::prefix('v1')->group(function () {
             Route::get('/discounts', [PosController::class, 'discounts'])
                 ->middleware('permission_or_snapshot:discount.view');
 
+            // FIX-POS-3 I01: exact lookup reads the current Matrix; do not hydrate report permissions.
             Route::get('/squad-users', [PosController::class, 'squadUsers'])
-                ->middleware('permission_or_snapshot:discount.view');
+                ->middleware(\App\Http\Middleware\FixPos3I01SquadLookupMatrix::class);
 
             Route::post('/open-bills/verify-delete-pin', [UserManagementController::class, 'verifyOutletDeleteBillPin'])
                 ->middleware('permission_or_snapshot:sale.cancel.approve');

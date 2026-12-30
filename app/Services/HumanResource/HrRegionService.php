@@ -37,17 +37,19 @@ final class HrRegionService
      * cannot override a revoked or absent exact role/level menu row. */
     public function authorize(Request $request, string $action): void
     {
-        $access=app(UserManagementService::class)->buildSessionAccess($request->user());
-        $menu=collect($access['menus']??[])->first(fn($m)=>($m['code']??null)===self::MENU
+        $access=app(UserManagementService::class)->buildSessionAccess($request->user(),null,true);
+        $matches=collect($access['menus']??[])->filter(fn($m)=>($m['code']??null)===self::MENU
             && ($m['path']??null)===self::PATH && ($m['portal_code']??null)==='human-resource');
+        $menu=$matches->first();
         $flag=['view'=>'can_view','create'=>'can_create','update'=>'can_edit','delete'=>'can_delete'][$action]??null;
-        abort_unless($flag && ($menu['can_view']??false) && ($menu[$flag]??false),403,'Akses Data Wilayah tidak diizinkan oleh Access Matrix.');
+        abort_unless($matches->count()===1 && $flag && ($menu['can_view']??false)===true
+            && ($menu[$flag]??false)===true,403,'Akses Data Wilayah tidak diizinkan oleh Access Matrix.');
     }
 
     /** Minimal lookup for existing Outlet form, not permission to edit regions. */
     public function authorizeLookup(Request $request): void
     {
-        $access=app(UserManagementService::class)->buildSessionAccess($request->user());
+        $access=app(UserManagementService::class)->buildSessionAccess($request->user(),null,true);
         foreach($access['menus']??[] as $menu){
             if (($menu['portal_code']??null)!=='human-resource') continue;
             if (($menu['code']??null)===self::MENU && ($menu['path']??null)===self::PATH && ($menu['can_view']??false)) return;
